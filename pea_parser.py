@@ -6,6 +6,8 @@ estructurado y permitiendo la extracción de contenidos semanales o por unidades
 
 import io
 import re
+import unicodedata
+from pathlib import Path
 from typing import List, Dict, Any, Tuple, Optional
 import mammoth
 from docx import Document
@@ -172,6 +174,69 @@ def parse_pea_file(file_source: Any, filename: str) -> str:
                 return f.read()
     else:
         raise ValueError(f"Formato no soportado para '{filename}'. Debe ser .docx, .pdf o .xlsx.")
+
+
+def detect_subject(markdown_text: str, filename: str) -> str:
+    """Obtiene la asignatura de la cabecera del PEA o de un nombre con código curricular."""
+    course_code = r"[A-Z]{2,10}-\d{2,5}"
+    for line in markdown_text.splitlines()[:30]:
+        text = line.strip().lstrip("#| ").replace("**", "")
+        match = re.match(
+            rf"(?:asignatura\s*(?::\s*\|?|\|)\s*|{course_code}\s*:\s*)([^|\s][^|]*)",
+            text, re.IGNORECASE,
+        )
+        if match:
+            return match.group(1).strip()
+
+    stem = Path(filename).stem
+    match = re.fullmatch(rf"{course_code}[\s_–—:]+(.+)", stem, re.IGNORECASE)
+    if not match:
+        return ""
+    return re.sub(r"\s+(?:resumen(?:\s+old)?|old)\s*$", "", match.group(1), flags=re.IGNORECASE).strip()
+
+
+def extract_word_week_requirements(content: bytes) -> Dict[int, Dict[str, str]]:
+    """Lee las columnas curriculares de las tablas Word sin perder sus celdas."""
+    weeks: Dict[int, Dict[str, str]] = {}
+    for table in Document(io.BytesIO(content)).tables:
+        columns: Dict[str, int] = {}
+        for row in table.rows:
+            cells = [cell.text.strip() for cell in row.cells]
+            labels = [
+                " ".join("".join(char for char in unicodedata.normalize("NFD", cell.casefold())
+                                 if not unicodedata.combining(char)).split())
+                for cell in cells
+            ]
+            if "semana" in labels:
+                columns = {"semana": labels.index("semana")}
+                for index, label in enumerate(labels):
+                    if label.startswith("resultado") and "aprendizaje" in label:
+                        columns["resultado"] = index
+                    elif label.startswith(("contenido", "temas y subtemas")):
+                        columns["temas"] = index
+                    elif label.startswith("actividad"):
+                        if "docencia" in label:
+                            columns["docencia"] = index
+                        elif "practica" in label:
+                            columns["practica"] = index
+                        elif "autonom" in label:
+                            columns["autonoma"] = index
+                    elif label.startswith("evidencia"):
+                        columns["evidencia"] = index
+                continue
+            if not {"semana", "resultado", "temas"} <= columns.keys() or max(columns.values()) >= len(cells):
+                continue
+            match = re.fullmatch(r"(?:semana\s+)?(0?[1-9]|1[0-6])", cells[columns["semana"]], re.IGNORECASE)
+            if not match:
+                continue
+            week = int(match.group(1))
+            requirements = {key: cells[index] for key, index in columns.items() if key != "semana" and cells[index]}
+            if not {"resultado", "temas"} <= requirements.keys():
+                continue
+            if week in weeks and weeks[week] != requirements:
+                return {}  # Las dos filas de la misma semana no se pueden asignar sin ambigüedad.
+            weeks[week] = requirements
+    return weeks
 
 
 def detect_units(markdown_text: str) -> List[Dict[str, Any]]:

@@ -55,6 +55,7 @@ def build_executable():
         "PEA.md",
         "PEA.pdf",
         "README.md",
+        "run_app.py",
         "iniciar_app.bat",
         "Lanzador_PlanClaseAI.vbs"
     ]
@@ -100,4 +101,4 @@ def build_executable():
 
 
 if __name__ == "__main__":
-    build_executable()
+    sys.exit(0 if build_executable() else 1)

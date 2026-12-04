@@ -5,35 +5,22 @@ con 5 estrategias y 3 habilidades blandas oficiales por semana.
 """
 
 import json
-import os
 import re
+import time
+import unicodedata
+from urllib.parse import quote
 from typing import Dict, Any, Optional, List, Callable, Tuple
 import requests
 from catalog_service import get_strategies_list, get_soft_skills_list
 
-GENAI_SDK = None
-try:
-    from google import genai
-    from google.genai import types as genai_types
-    GENAI_SDK = "google-genai"
-except ImportError:
-    try:
-        import google.generativeai as legacy_genai
-        GENAI_SDK = "legacy"
-    except ImportError:
-        GENAI_SDK = None
-
-
 # Catálogo de Proveedores de IA soportados
 AI_PROVIDERS = {
     "Google Gemini": {
-        "default_model": "gemini-flash-lite-latest",
+        "default_model": "gemini-3.5-flash-lite",
         "models": [
-            "gemini-flash-lite-latest",
-            "gemini-flash-latest",
-            "gemini-2.0-flash",
-            "gemini-1.5-flash",
-            "gemini-2.0-flash-lite",
+            "gemini-3.5-flash-lite",
+            "gemini-3.1-flash-lite",
+            "gemini-3.6-flash",
         ],
         "key_prefix": "AIza...",
         "help_url": "https://aistudio.google.com/app/apikey",
@@ -85,55 +72,269 @@ AI_PROVIDERS = {
     },
 }
 
-# Modelos oficiales válidos de Google Gemini (priorizando el modelo activo y validado en pruebas)
-DEFAULT_MODEL = "gemini-flash-lite-latest"
-VERIFIED_FREE_MODELS = AI_PROVIDERS["Google Gemini"]["models"]
-
-# Modelos descontinuados por Google o restringidos en v1beta que deben excluirse
-DEPRECATED_OR_RESTRICTED_MODELS = {
-    "gemini-2.5-flash",
-    "gemini-1.5-pro",
-    "gemini-3.8-flash",
+DEFAULT_MODEL = AI_PROVIDERS["Google Gemini"]["default_model"]
+FREE_MODEL_PREFERENCES = {
+    "Google Gemini": tuple(AI_PROVIDERS["Google Gemini"]["models"]),
+    "Groq Cloud": ("llama-3.3-70b-versatile", "llama-3.1-8b-instant"),
 }
+AUTO_PROVIDERS = {*FREE_MODEL_PREFERENCES, "OpenRouter"}
+OPENROUTER_MAX_MODELS = 3
+GEMINI_MODELS_URL = "https://generativelanguage.googleapis.com/v1beta/models"
 
 
-def get_available_models(api_key: str) -> List[str]:
-    """
-    Consulta a la API de Google Gemini qué modelos están habilitados
-    específicamente para la API Key provista por el docente, filtrando
-    modelos retirados o restringidos.
-    """
-    if not api_key or not api_key.strip():
-        return VERIFIED_FREE_MODELS
+class IncompleteModelResponse(ValueError):
+    """La API respondió, pero el contenido no permite completar el bloque."""
 
-    clean_key = api_key.strip()
+
+class TruncatedModelResponse(IncompleteModelResponse):
+    """La salida llegó al límite de tokens del modelo."""
+
+
+class ProviderError(RuntimeError):
+    def __init__(self, status, message, retry_after=None, shared=False):
+        super().__init__(message)
+        self.status = status
+        self.retry_after = retry_after
+        self.shared = shared
+
+
+def check_provider_response(response, provider: str) -> dict:
     try:
-        if GENAI_SDK == "google-genai":
-            from google import genai
-            client = genai.Client(api_key=clean_key)
-            found_models = []
-            for m in client.models.list():
-                actions = getattr(m, "supported_actions", []) or []
-                if not actions or "generateContent" in actions:
-                    name = m.name.replace("models/", "") if m.name else ""
-                    if (
-                        name
-                        and ("gemini" in name.lower())
-                        and ("embed" not in name.lower())
-                        and ("vision" not in name.lower())
-                        and (name not in DEPRECATED_OR_RESTRICTED_MODELS)
-                    ):
-                        found_models.append(name)
-            if found_models:
-                # Ordenar poniendo primero los modelos prioritarios recomendados
-                prioritized = [m for m in VERIFIED_FREE_MODELS if m in found_models]
-                others = [m for m in found_models if m not in prioritized]
-                result = prioritized + others
-                return result if result else VERIFIED_FREE_MODELS
-    except Exception as e:
-        print(f"Aviso: No se pudo consultar la lista dinámica de modelos ({e}). Usando lista estándar.")
+        data = response.json()
+    except ValueError:
+        data = {}
+    if not isinstance(data, dict):
+        data = {}
+    error = data.get("error") or {}
+    if response.ok and not error and data:
+        return data
+    if response.ok and not data:
+        raise IncompleteModelResponse("La API devolvió una respuesta vacía o fuera del formato JSON.")
+    if not isinstance(error, dict):
+        error = {"message": str(error)}
+    metadata = error.get("metadata") or {}
+    limit_source = metadata.get("limit_source", "")
+    shared = isinstance(limit_source, str) and limit_source.startswith("openrouter_free_tier")
+    try:
+        headers = metadata.get("headers") or {}
+        retry_after = float(response.headers.get("Retry-After") or headers.get("Retry-After") or headers.get("retry-after", ""))
+    except (TypeError, ValueError):
+        retry_after = None
+    if retry_after is None:
+        for detail in error.get("details") or []:
+            delay = detail.get("retryDelay", "")
+            if isinstance(delay, str) and re.fullmatch(r"\d+(?:\.\d+)?s", delay):
+                retry_after = float(delay[:-1])
+                break
+    status = error.get("code") if response.ok else response.status_code
+    if not isinstance(status, int):
+        status = response.status_code
+    message = error.get("message") or response.reason or "Error de API"
+    raise ProviderError(status, f"{provider} ({status}): {message}", retry_after, shared)
 
-    return VERIFIED_FREE_MODELS
+
+def get_automatic_models(provider: str, api_key: str) -> List[str]:
+    """Consulta el catálogo del proveedor y devuelve candidatos del nivel gratuito."""
+    if provider == "Google Gemini":
+        available = set()
+        params = {"pageSize": 1000}
+        while True:
+            response = requests.get(
+                GEMINI_MODELS_URL, params=params,
+                headers={"x-goog-api-key": api_key.strip()}, timeout=(4, 10),
+            )
+            data = check_provider_response(response, provider)
+            available.update(
+                item["name"].removeprefix("models/") for item in data.get("models", [])
+                if "generateContent" in item.get("supportedGenerationMethods", [])
+            )
+            next_page = data.get("nextPageToken")
+            if not next_page or next_page == params.get("pageToken"):
+                break
+            params["pageToken"] = next_page
+    elif provider in {"OpenRouter", "Groq Cloud"}:
+        endpoint = (
+            "https://openrouter.ai/api/v1/models"
+            if provider == "OpenRouter" else "https://api.groq.com/openai/v1/models"
+        )
+        response = requests.get(
+            endpoint, headers={"Authorization": f"Bearer {api_key.strip()}"}, timeout=15,
+        )
+        data = check_provider_response(response, provider)
+        if provider == "OpenRouter":
+            candidates = []
+            for item in data.get("data", []):
+                model = item.get("id", "")
+                price = item.get("pricing") or {}
+                parameters = item.get("supported_parameters") or []
+                architecture = item.get("architecture") or {}
+                if (
+                    model.endswith(":free")
+                    and all(str(price.get(key)) in {"0", "0.0"} for key in ("prompt", "completion"))
+                    and "response_format" in parameters
+                    and "text" in (architecture.get("output_modalities") or ["text"])
+                ):
+                    candidates.append(item)
+            # A partir de un contexto suficiente, evita priorizar modelos por su ventana máxima.
+            candidates.sort(key=lambda item: (
+                (item.get("context_length") or 0) < 24000,
+                "reasoning" in (item.get("supported_parameters") or []),
+                bool(re.search(r"(?:preview|experimental|(?:^|[-/])vl(?:[-:]|$))", item["id"])),
+                -min(item.get("context_length") or 0, 24000),
+                item["id"],
+            ))
+            return [item["id"] for item in candidates[:OPENROUTER_MAX_MODELS]]
+        available = {item["id"] for item in data.get("data", []) if item.get("active", True)}
+    else:
+        return []
+    return [model for model in FREE_MODEL_PREFERENCES[provider] if model in available]
+
+
+def provider_error_details(exc):
+    status = getattr(exc, "status", None)
+    if not isinstance(status, int):
+        status = getattr(exc, "status_code", None) or getattr(exc, "code", None)
+    message = str(exc).casefold()
+    if status is None:
+        match = re.search(r"\b(400|401|402|403|404|429|500|502|503|504)\b", message)
+        status = int(match.group(1)) if match else None
+    if callable(status):
+        status = None
+    retry_after = getattr(exc, "retry_after", None)
+    if retry_after is None:
+        match = re.search(r"(?:retrydelay['\"]?\s*:\s*['\"]|retry in\s+)([\d.]+)s", message)
+        if match:
+            retry_after = float(match.group(1))
+    shared = getattr(exc, "shared", False) or any(
+        marker in message for marker in (
+            "openrouter_free_tier", "free-models-per-day", "free-models-per-min",
+            "spend cap", "project spend", "daily free model", "free model daily",
+        )
+    )
+    return status, retry_after, shared
+
+
+def describe_model_error(exc, status) -> str:
+    if isinstance(exc, requests.exceptions.ConnectTimeout):
+        return "tiempo agotado al abrir la conexión"
+    if isinstance(exc, requests.exceptions.ReadTimeout):
+        return "el modelo no respondió a tiempo"
+    if isinstance(exc, requests.exceptions.SSLError):
+        return "error de certificado TLS"
+    if isinstance(exc, requests.exceptions.ConnectionError):
+        return "fallo de red al conectar con el proveedor"
+    if isinstance(exc, IncompleteModelResponse):
+        return str(exc)
+    if status == 429:
+        return "HTTP 429: cuota o capacidad del modelo agotada"
+    if status == 404:
+        return "HTTP 404: modelo no disponible para esta clave"
+    if status == 503:
+        return "HTTP 503: modelo temporalmente saturado"
+    if status:
+        return f"HTTP {status}: {str(exc)[:160]}"
+    return f"respuesta no procesable ({type(exc).__name__})"
+
+
+class ModelAvailability:
+    """Conserva disponibilidad y último modelo válido por proveedor y clave."""
+    def __init__(self):
+        self.unavailable = set()
+        self.retry_at = {}
+        self.provider_retry_at = 0.0
+        self.preferred = ""
+
+    def ready(self, models):
+        now = time.monotonic()
+        if self.provider_retry_at > now:
+            return []
+        return [model for model in models if model not in self.unavailable and self.retry_at.get(model, 0) <= now]
+
+    def failed(self, model, status, wait):
+        if status == 404:
+            self.unavailable.add(model)
+        elif status in {429, 502, 503, 504}:
+            delay = max(wait or 0, 60 if status == 429 else 30)
+            self.retry_at[model] = time.monotonic() + delay
+
+
+class ModelRouter:
+    """Conserva el modelo activo y las cuotas detectadas durante un semestre."""
+    def __init__(self, provider, api_key, models, availability=None):
+        self.provider = provider
+        self.api_key = api_key
+        self.models = list(dict.fromkeys(models))
+        self.active = self.models[0] if self.models else ""
+        self.exhausted = set()
+        self.availability = availability if availability is not None else ModelAvailability()
+
+    def request(self, system, prompt, validate, *, notify=None, split_on_truncation=False, probe=False):
+        errors = []
+        order = list(dict.fromkeys([self.active, *self.models]))
+        ready = self.availability.ready(order)
+        for index, model in enumerate(ready):
+            if not model or model in self.exhausted:
+                continue
+            retried_rate_limit = False
+            for _ in range(2):
+                try:
+                    if notify:
+                        notify(model)
+                    options = {"probe": probe} if self.provider in {"OpenRouter", "Google Gemini"} else {}
+                    raw = call_provider_api(self.provider, self.api_key, model, system, prompt, **options)
+                except Exception as exc:
+                    status, wait, shared = provider_error_details(exc)
+                    if isinstance(exc, TruncatedModelResponse):
+                        if split_on_truncation:
+                            self.active = model
+                            raise
+                    if status in {401, 402, 403}:
+                        raise RuntimeError(f"{self.provider}: revisa la clave, el permiso o el saldo de la cuenta.") from exc
+                    if isinstance(exc, (requests.exceptions.ConnectTimeout, requests.exceptions.ConnectionError)):
+                        raise RuntimeError(f"{self.provider}: {describe_model_error(exc, status)}.") from exc
+                    can_retry = shared or not any(option not in self.exhausted for option in ready[index + 1:])
+                    if status == 429 and can_retry and not retried_rate_limit and wait is not None and 0 <= wait <= 8:
+                        retried_rate_limit = True
+                        time.sleep(wait)
+                        continue
+                    if status == 429 and shared:
+                        self.availability.provider_retry_at = time.monotonic() + max(wait or 0, 30)
+                        raise RuntimeError(f"{self.provider}: se alcanzó un límite compartido. Puedes reanudar cuando se restablezca.") from exc
+                    self.availability.failed(model, status, wait)
+                    if status in {404, 429, 502, 503, 504} or isinstance(exc, requests.exceptions.ReadTimeout):
+                        self.exhausted.add(model)
+                    errors.append(f"{model}: {describe_model_error(exc, status)}")
+                    break
+                try:
+                    result = validate(clean_json_response(raw))
+                except (ValueError, TypeError, AttributeError) as exc:
+                    errors.append(f"{model}: {exc}")
+                    break
+                self.active = model
+                self.availability.preferred = model
+                return result, model
+        details = "; ".join(errors) or "No hay un modelo activo. Espera a que se recupere la cuota o selecciona otro proveedor."
+        raise RuntimeError(details)
+
+
+def test_provider_connection(provider: str, api_key: str, model_name: str,
+                             availability: Optional[ModelAvailability] = None) -> Tuple[bool, str]:
+    """Comprueba el modelo exacto con el formato JSON que usa PlanClase."""
+    def validate_probe(data):
+        if not isinstance(data, dict) or data.get("conexion") != "ok":
+            raise ValueError("El modelo no devolvió el JSON esperado.")
+        return data
+
+    try:
+        ModelRouter(provider, api_key, [model_name], availability).request(
+            "Devuelve solo un objeto JSON.",
+            'Responde exactamente con {"conexion":"ok"}.',
+            validate_probe,
+            probe=True,
+        )
+    except RuntimeError as exc:
+        return False, str(exc)
+    return True, f"Conexión y salida JSON verificadas con {model_name}."
 
 
 def call_provider_api(
@@ -141,7 +342,9 @@ def call_provider_api(
     api_key: str,
     model_name: str,
     system_prompt: str,
-    user_prompt: str
+    user_prompt: str,
+    *,
+    probe: bool = False,
 ) -> str:
     """
     Despacha la petición a la API correspondiente según el proveedor seleccionado:
@@ -150,35 +353,30 @@ def call_provider_api(
     clean_key = api_key.strip()
 
     if provider == "Google Gemini":
-        if GENAI_SDK == "google-genai":
-            from google import genai
-            from google.genai import types
-            client = genai.Client(api_key=clean_key)
-            response = client.models.generate_content(
-                model=model_name,
-                contents=user_prompt,
-                config=types.GenerateContentConfig(
-                    system_instruction=system_prompt,
-                    response_mime_type="application/json",
-                    temperature=0.3,
-                )
-            )
-            return response.text or ""
-        elif GENAI_SDK == "legacy":
-            import google.generativeai as legacy_genai
-            legacy_genai.configure(api_key=clean_key)
-            model = legacy_genai.GenerativeModel(
-                model_name=model_name,
-                system_instruction=system_prompt,
-                generation_config={
-                    "response_mime_type": "application/json",
-                    "temperature": 0.3,
-                }
-            )
-            resp = model.generate_content(user_prompt)
-            return resp.text or ""
-        else:
-            raise RuntimeError("SDK de Google GenAI no disponible en este entorno.")
+        name = model_name.removeprefix("models/")
+        generation_config = {"responseMimeType": "application/json", "temperature": 0.3}
+        if name in FREE_MODEL_PREFERENCES[provider]:
+            generation_config["thinkingConfig"] = {"thinkingLevel": "MINIMAL"}
+        payload = {
+            "systemInstruction": {"parts": [{"text": system_prompt}]},
+            "contents": [{"role": "user", "parts": [{"text": user_prompt}]}],
+            "generationConfig": generation_config,
+        }
+        response = requests.post(
+            f"{GEMINI_MODELS_URL}/{quote(name, safe='')}:generateContent",
+            headers={"x-goog-api-key": clean_key},
+            json=payload, timeout=(4, 12 if probe else 45),
+        )
+        data = check_provider_response(response, provider)
+        candidates = data.get("candidates") or []
+        candidate = candidates[0] if candidates else {}
+        if candidate.get("finishReason") == "MAX_TOKENS":
+            raise TruncatedModelResponse("Gemini informó que el modelo alcanzó su límite de salida.")
+        parts = (candidate.get("content") or {}).get("parts") or []
+        content = "".join(part.get("text", "") for part in parts if not part.get("thought"))
+        if not content.strip():
+            raise IncompleteModelResponse("El modelo respondió sin texto utilizable.")
+        return content
 
     elif provider in ["Groq Cloud", "OpenRouter", "OpenAI"]:
         if provider == "Groq Cloud":
@@ -205,12 +403,20 @@ def call_provider_api(
             "temperature": 0.3,
             "response_format": {"type": "json_object"}
         }
+        if provider == "OpenRouter":
+            payload["provider"] = {"require_parameters": True}
 
-        resp = requests.post(endpoint, headers=headers, json=payload, timeout=120)
-        if resp.status_code != 200:
-            raise RuntimeError(f"Error {resp.status_code} desde {provider}: {resp.text}")
-        data = resp.json()
-        return data["choices"][0]["message"]["content"]
+        timeout = (4, 15 if probe else 40) if provider == "OpenRouter" else 120
+        resp = requests.post(endpoint, headers=headers, json=payload, timeout=timeout)
+        data = check_provider_response(resp, provider)
+        choices = data.get("choices") or []
+        choice = choices[0] if choices else {}
+        if choice.get("finish_reason") == "length":
+            raise TruncatedModelResponse("OpenRouter informó que el modelo alcanzó su límite de salida.")
+        content = (choice.get("message") or {}).get("content")
+        if not isinstance(content, str) or not content.strip():
+            raise IncompleteModelResponse("El modelo respondió sin texto utilizable.")
+        return content
 
     elif provider == "Anthropic Claude":
         endpoint = "https://api.anthropic.com/v1/messages"
@@ -229,9 +435,7 @@ def call_provider_api(
             "temperature": 0.3
         }
         resp = requests.post(endpoint, headers=headers, json=payload, timeout=120)
-        if resp.status_code != 200:
-            raise RuntimeError(f"Error {resp.status_code} desde Anthropic: {resp.text}")
-        data = resp.json()
+        data = check_provider_response(resp, provider)
         content_blocks = data.get("content", [])
         text_parts = [b.get("text", "") for b in content_blocks if b.get("type") == "text"]
         return "".join(text_parts)
@@ -240,190 +444,196 @@ def call_provider_api(
         raise ValueError(f"Proveedor de IA no reconocido: {provider}")
 
 
-def test_provider_connection(provider: str, api_key: str, model_name: str) -> Tuple[bool, str]:
-    """Prueba la conexión con cualquier proveedor enviando un saludo simple."""
-    try:
-        if not api_key or not api_key.strip():
-            return False, "La API Key no puede estar vacía."
-
-        clean_key = api_key.strip()
-        if provider == "Google Gemini":
-            avail = get_available_models(clean_key)
-            from google import genai
-            test_client = genai.Client(api_key=clean_key)
-            test_models = [model_name] + [m for m in avail if m != model_name]
-            for m in test_models:
-                try:
-                    test_client.models.generate_content(model=m, contents="hola")
-                    return True, f"¡Conexión verificada exitosamente con Google Gemini ({m})!"
-                except Exception:
-                    continue
-            return False, "No se pudo conectar con ningún modelo de Gemini disponible."
-
-        elif provider in ["Groq Cloud", "OpenRouter", "OpenAI"]:
-            if provider == "Groq Cloud":
-                endpoint = "https://api.groq.com/openai/v1/chat/completions"
-            elif provider == "OpenRouter":
-                endpoint = "https://openrouter.ai/api/v1/chat/completions"
-            else:
-                endpoint = "https://api.openai.com/v1/chat/completions"
-
-            headers = {
-                "Authorization": f"Bearer {clean_key}",
-                "Content-Type": "application/json"
-            }
-            if provider == "OpenRouter":
-                headers["HTTP-Referer"] = "https://github.com/PlanClaseAI"
-                headers["X-Title"] = "PlanClase AI"
-
-            payload = {
-                "model": model_name,
-                "messages": [{"role": "user", "content": "hola"}],
-                "max_tokens": 10
-            }
-            resp = requests.post(endpoint, headers=headers, json=payload, timeout=20)
-            if resp.status_code == 200:
-                return True, f"¡Conexión verificada exitosamente con {provider} ({model_name})!"
-            else:
-                return False, f"Error {resp.status_code} desde {provider}: {resp.text}"
-
-        elif provider == "Anthropic Claude":
-            endpoint = "https://api.anthropic.com/v1/messages"
-            headers = {
-                "x-api-key": clean_key,
-                "anthropic-version": "2023-06-01",
-                "content-type": "application/json"
-            }
-            payload = {
-                "model": model_name,
-                "messages": [{"role": "user", "content": "hola"}],
-                "max_tokens": 10
-            }
-            resp = requests.post(endpoint, headers=headers, json=payload, timeout=20)
-            if resp.status_code == 200:
-                return True, f"¡Conexión verificada exitosamente con Anthropic ({model_name})!"
-            else:
-                return False, f"Error {resp.status_code} desde Anthropic: {resp.text}"
-
-        return False, f"Proveedor desconocido: {provider}"
-    except Exception as e:
-        return False, str(e)
-
-
 SYSTEM_INSTRUCTION_SEMESTRE = """
-Eres un especialista senior en Planificación Curricular y Docencia Universitaria en Ingeniería y Ciencias Aplicadas.
-Tu misión es estructurar la planificación didáctica oficial para un mes específico (bloque de 4 semanas)
-a partir del documento rector PEA (Proceso de Enseñanza-Aprendizaje).
+Eres especialista en planificación curricular. Usa el PEA como fuente de datos.
+Conserva los temas y resultados de aprendizaje de la semana según el documento.
+Si el PEA no asigna semanas explícitas, distribuye sus contenidos en el semestre
+siguiendo el orden de las unidades. Omite valores institucionales, bibliografía
+y ejemplos ajenos a los contenidos de la asignatura.
 
-REGLAS INSTITUCIONALES CRÍTICAS:
-1. Debes seleccionar las Estrategias Metodológicas (MetodoX.Y) EXCLUSIVAMENTE de la lista de estrategias oficiales provista.
-2. Debes seleccionar las Habilidades Blandas (HabilidadX.Y) EXCLUSIVAMENTE de la lista de habilidades oficiales provista.
-3. Debes detallar los contenidos del PEA específicos para las 4 semanas asignadas a este mes.
-4. Para cada una de las 4 semanas debes formular:
-   - Tema-Subtemas: Contenidos temáticos precisos según el PEA.
-   - Resultados_aprendizaje: Resultado observable redactado en tercera persona.
-   - 5 Métodos del catálogo oficial.
-   - 3 Habilidades blandas del catálogo oficial.
-   - Actividades de Inicio (activación de saberes previos y motivación con tiempos).
-   - Actividades de Desarrollo (exposición dialogada, prácticas de laboratorio y trabajo colaborativo).
-   - Actividades Finales (evaluación formativa, retroalimentación y síntesis).
-   - Actividad Autónoma (trabajo independiente, preparación de reportes o ejercicios).
-
-REGLA DE FORMATO:
-Debes responder ÚNICAMENTE con un objeto JSON válido, sin delimitadores explicativos adicionales.
+Para cada semana formula actividades concretas de inicio, desarrollo, cierre y
+trabajo autónomo. Indica qué hará el estudiante y qué evidencia producirá.
+Describe cada actividad en una o dos frases concretas.
+Respeta la modalidad y el resultado de aprendizaje. En referencias_pea, copia
+una frase breve del PEA para el tema y otra para el resultado (al menos dos palabras).
+Redacta cada consigna con naturalidad y menciona los conceptos técnicos de la
+semana que el estudiante usará en esa actividad. No añadas citas por actividad.
+Selecciona cinco estrategias y tres habilidades de los catálogos indicados.
+Devuelve exclusivamente el objeto JSON solicitado. Si falta información
+curricular para una semana, devuelve sus campos curriculares vacíos.
 """
 
+ACTIVITY_FIELDS = ("Act_ini", "Act_des", "Act_fin", "Act_aut")
 
-PROMPT_TEMPLATE_MONTH = """
-A continuación tienes el contenido del PEA oficial a planificar:
+CURRICULAR_WEEK = re.compile(
+    r"^\s*(?:#{1,6}\s*)?(?:\|\s*)?(?:semana\s+(0?[1-9]|1[0-6])(?=[\s:|.\-–—]|$)"
+    r"|(0?[1-9]|1[0-6])\s*(?=\|))",
+    re.IGNORECASE | re.MULTILINE,
+)
+CURRICULAR_UNIT = re.compile(
+    r"^\s*(?:#{1,6}\s*)?(?:\|\s*)?unidad\s+(?:[IVXLCDM]+|\d+)(?=\W|$)",
+    re.IGNORECASE | re.MULTILINE,
+)
+END_CURRICULUM = re.compile(
+    r"^[ \t]*(?:#{1,6}[ \t]*)?estrategias metodol[oó]gicas[ \t]*$",
+    re.IGNORECASE | re.MULTILINE,
+)
 
-```markdown
-{pea_content}
-```
 
-Parámetros de este Bloque Mensual:
-- Mes a Planificar: MES {month_number} (Semanas del Semestre: {start_week} a {end_week})
-- Asignatura: {asignatura}
-- Nivel de Complejidad: {complexity}
-- Metodología sugerida: {methodology}
-- Modalidad: {modality}
-- Instrucciones particulares del docente: {special_instructions}
+def extract_week_sources(pea_content: str) -> Dict[int, str]:
+    """Identifica semanas explícitas o filas numeradas dentro de unidades."""
+    units = list(CURRICULAR_UNIT.finditer(pea_content))
+    if units:
+        # Descarta menciones semanales de valores y de otras secciones iniciales.
+        content = pea_content[units[0].start():]
+    elif re.search(r"valores institucionales", pea_content, re.IGNORECASE):
+        return {}
+    else:
+        content = pea_content
 
-CATÁLOGO OFICIAL DE ESTRATEGIAS METODOLÓGICAS (Selecciona exactamente 5 por semana de aquí):
-{strategies_catalog}
+    markers = list(CURRICULAR_WEEK.finditer(content))
+    numbers = [int(marker.group(1) or marker.group(2)) for marker in markers]
+    # Las repeticiones o el desorden impiden asignar bloques con confianza.
+    if len(numbers) < 2 or numbers != list(range(numbers[0], numbers[-1] + 1)):
+        return {}
 
-CATÁLOGO OFICIAL DE HABILIDADES BLANDAS (Selecciona exactamente 3 por semana de aquí):
-{skills_catalog}
+    sources = {}
+    for idx, marker in enumerate(markers):
+        end = markers[idx + 1].start() if idx + 1 < len(markers) else len(content)
+        next_unit = CURRICULAR_UNIT.search(content, marker.end(), end)
+        if next_unit:
+            end = next_unit.start()
+        sources[numbers[idx]] = content[marker.start():end].strip()
+    return sources
 
-Genera la planificación de las 4 semanas de este mes y responde con un JSON que tenga EXACTAMENTE esta estructura:
 
-{{
-  "semana_1": {{
-    "Tema-Subtemas1": "Temas y subtemas de la semana {start_week}",
-    "Resultados_aprendizaje1": "Resultado de aprendizaje de la semana {start_week}",
-    "Metodo1.1": "Estrategia 1",
-    "Metodo1.2": "Estrategia 2",
-    "Metodo1.3": "Estrategia 3",
-    "Metodo1.4": "Estrategia 4",
-    "Metodo1.5": "Estrategia 5",
-    "Habilidad1.1": "Habilidad blanda 1",
-    "Habilidad1.2": "Habilidad blanda 2",
-    "Habilidad1.3": "Habilidad blanda 3",
-    "Act_ini1": "Actividades de inicio",
-    "Act_des1": "Actividades de desarrollo",
-    "Act_fin1": "Actividades de cierre/final",
-    "Act_aut1": "Actividad autónoma asignada"
-  }},
-  "semana_2": {{
-    "Tema-Subtemas2": "Temas y subtemas de la semana {w2}",
-    "Resultados_aprendizaje2": "Resultado de aprendizaje de la semana {w2}",
-    "Metodo2.1": "Estrategia 1",
-    "Metodo2.2": "Estrategia 2",
-    "Metodo2.3": "Estrategia 3",
-    "Metodo2.4": "Estrategia 4",
-    "Metodo2.5": "Estrategia 5",
-    "Habilidad2.1": "Habilidad blanda 1",
-    "Habilidad2.2": "Habilidad blanda 2",
-    "Habilidad2.3": "Habilidad blanda 3",
-    "Act_ini2": "Actividades de inicio",
-    "Act_des2": "Actividades de desarrollo",
-    "Act_fin2": "Actividades de cierre/final",
-    "Act_aut2": "Actividad autónoma asignada"
-  }},
-  "semana_3": {{
-    "Tema-Subtemas3": "Temas y subtemas de la semana {w3}",
-    "Resultados_aprendizaje3": "Resultado de aprendizaje de la semana {w3}",
-    "Metodo3.1": "Estrategia 1",
-    "Metodo3.2": "Estrategia 2",
-    "Metodo3.3": "Estrategia 3",
-    "Metodo3.4": "Estrategia 4",
-    "Metodo3.5": "Estrategia 5",
-    "Habilidad3.1": "Habilidad blanda 1",
-    "Habilidad3.2": "Habilidad blanda 2",
-    "Habilidad3.3": "Habilidad blanda 3",
-    "Act_ini3": "Actividades de inicio",
-    "Act_des3": "Actividades de desarrollo",
-    "Act_fin3": "Actividades de cierre/final",
-    "Act_aut3": "Actividad autónoma asignada"
-  }},
-  "semana_4": {{
-    "Tema-Subtemas4": "Temas y subtemas de la semana {w4}",
-    "Resultados_aprendizaje4": "Resultado de aprendizaje de la semana {w4}",
-    "Metodo4.1": "Estrategia 1",
-    "Metodo4.2": "Estrategia 2",
-    "Metodo4.3": "Estrategia 3",
-    "Metodo4.4": "Estrategia 4",
-    "Metodo4.5": "Estrategia 5",
-    "Habilidad4.1": "Habilidad blanda 1",
-    "Habilidad4.2": "Habilidad blanda 2",
-    "Habilidad4.3": "Habilidad blanda 3",
-    "Act_ini4": "Actividades de inicio",
-    "Act_des4": "Actividades de desarrollo",
-    "Act_fin4": "Actividades de cierre/final",
-    "Act_aut4": "Actividad autónoma asignada"
-  }}
-}}
-"""
+def extract_unit_sources(curriculum: str) -> Dict[int, str]:
+    """Usa unidades completas si el PDF separó el número de semana de su fila."""
+    units = list(CURRICULAR_UNIT.finditer(curriculum))
+    if len(units) < 2:
+        return {}
+    markers = re.compile(r"^[ \t]*(?:\|[ \t]*(\d{1,2})(?=[ \t|])|(\d{1,2})(?=[ \t]{2,}[^\W\d_]))", re.MULTILINE)
+    sources = {}
+    for index, unit in enumerate(units):
+        end = units[index + 1].start() if index + 1 < len(units) else len(curriculum)
+        block = curriculum[unit.start():end].strip()
+        before = len(sources)
+        for match in markers.finditer(block):
+            number = int(match.group(1) or match.group(2))
+            if 1 <= number <= 16 and number == len(sources) + 1:
+                sources[number] = block
+        if len(sources) == before:
+            return {}
+    return sources if len(sources) == 16 else {}
+
+
+def compact_curriculum(content: str) -> str:
+    """Suprime separadores visuales de tablas sin quitar contenido curricular."""
+    lines = []
+    for line in content.splitlines():
+        line = " ".join(line.split())
+        if line and any(char.isalnum() for char in line):
+            lines.append(line)
+    return "\n".join(lines)
+
+
+def week_fields(slot: int) -> List[str]:
+    return [
+        f"Tema-Subtemas{slot}",
+        f"Resultados_aprendizaje{slot}",
+        *[f"Metodo{slot}.{index}" for index in range(1, 6)],
+        *[f"Habilidad{slot}.{index}" for index in range(1, 4)],
+        *[f"{activity}{slot}" for activity in ACTIVITY_FIELDS],
+    ]
+
+
+def normalize_source(value: str) -> str:
+    folded = unicodedata.normalize("NFKD", value.casefold())
+    plain = "".join(char for char in folded if not unicodedata.combining(char))
+    return " " + " ".join(re.findall(r"[^\W_]+", plain)) + " "
+
+
+def curricular_fields(slot: int) -> Tuple[str, str]:
+    return f"Tema-Subtemas{slot}", f"Resultados_aprendizaje{slot}"
+
+
+def validate_week(week: Any, slot: int, source: str, other_curriculum: str = "",
+                  authoritative: Optional[Dict[str, str]] = None) -> Tuple[Dict[str, str], List[str]]:
+    """Comprueba campos y referencias antes de pasar los datos a Excel."""
+    if not isinstance(week, dict):
+        return {}, ["bloque semanal ausente"]
+    values = {
+        key: value.strip()
+        for key in week_fields(slot)
+        if isinstance(value := week.get(key), str)
+        and value.strip()
+        and value.strip().casefold() not in {"n/a", "null", "none", "sin información", "-", "—"}
+        and not re.search(r"\{\{.*?\}\}", value)
+    }
+    issues = [key for key in week_fields(slot) if key not in values]
+    references = week.get("referencias_pea")
+    if not isinstance(references, dict):
+        references = {}
+    normalized_source = normalize_source(source)
+    source_words = set(normalized_source.split())
+    curricular_keys = curricular_fields(slot)
+    anchors = {}
+    for key in curricular_keys:
+        if key not in values:
+            continue
+        reference = references.get(key)
+        phrase = normalize_source(reference) if isinstance(reference, str) else ""
+        authored = normalize_source(values[key])
+        if len(phrase.split()) >= 2 and phrase in normalized_source:
+            anchors[key] = phrase
+        elif len(authored.split()) >= 2 and authored in normalized_source:
+            anchors[key] = authored
+        else:
+            issues.append(f"{key}: falta una cita verificable del PEA")
+    curriculum_text = " ".join([*anchors.values(), *(values[key] for key in anchors)])
+    acronyms = {token.casefold() for token in re.findall(r"\b[A-Z][A-Z0-9]{1,6}\b", source)} - {"pea", "unidad", "semana"}
+    generic_words = {
+        "actividad", "actividades", "analizar", "analisis", "aprendizaje", "aplicar", "aplica",
+        "cierre", "comprender", "concepto", "conceptos", "contenido", "contenidos", "desarrollo",
+        "describe", "describir", "ejercicio", "ejercicios", "estudiante", "estudiantes", "evalua",
+        "evaluar", "evidencia", "explica", "explicar", "forma", "identifica", "identificar", "inicio",
+        "informacion", "informe", "modulo", "objetivo", "parte", "practica", "presentar", "proceso",
+        "realiza", "realizar", "resultado", "resultados", "semana", "sobre", "tema", "temas",
+        "tiene", "trabaja", "trabajo", "unidad", "usar", "utiliza", "utilizar", "verifica", "verificar",
+    }
+    technical_words = {
+        word for word in (set(normalize_source(curriculum_text).split()) & source_words) - generic_words
+        if (len(word) >= 4 and word.isalpha()) or word in acronyms
+    }
+    activity_keys = [f"{activity}{slot}" for activity in ACTIVITY_FIELDS]
+    normalized_other = (
+        normalize_source(other_curriculum)
+        if other_curriculum and other_curriculum != source and any(references.get(key) for key in activity_keys)
+        else ""
+    )
+    for key in activity_keys:
+        if key not in values or (authoritative and key in authoritative):
+            continue
+        reference = references.get(key)
+        phrase = normalize_source(reference) if isinstance(reference, str) else ""
+        activity_text = normalize_source(values[key])
+        activity_words = set(activity_text.split())
+        overlaps = {
+            word for word in technical_words
+            if word in activity_words or f"{word}s" in activity_words or f"{word}es" in activity_words
+            or (word.endswith("s") and word[:-1] in activity_words)
+            or (word.endswith("es") and word[:-2] in activity_words)
+        }
+        if len(phrase.split()) >= 2 and phrase in normalized_other and phrase not in normalized_source:
+            issues.append(f"{key}: la cita corresponde a otro bloque del PEA")
+        elif not (
+            any(anchor in activity_text and technical_words.intersection(anchor.split()) for anchor in anchors.values())
+            or len(overlaps) >= 2
+            or bool(overlaps & acronyms)
+            or any(len(word) >= 7 for word in overlaps)
+        ):
+            issues.append(f"{key}: incluye en la consigna un concepto técnico del tema o resultado de esta semana")
+    return values, issues
 
 
 def clean_json_response(raw_text: str) -> Dict[str, Any]:
@@ -443,317 +653,246 @@ def clean_json_response(raw_text: str) -> Dict[str, Any]:
                 return json.loads(match.group(1))
             except json.JSONDecodeError:
                 pass
-        raise ValueError(f"No se pudo decodificar la respuesta JSON de Gemini:\n{text[:500]}")
-
-
-def flatten_monthly_plan(nested_plan: Dict[str, Any], month_number: int = 1) -> Dict[str, str]:
-    """
-    Aplana y normaliza el diccionario mensual devuelto por la IA.
-    Detecta automáticamente las 4 semanas del mes, resuelve discrepancias de nombrado
-    (con o sin sufijo numérico, subobjetos de actividades o listas) y asegura que
-    ninguna etiqueta quede vacía o sin mapear.
-    """
-    flat: Dict[str, str] = {}
-    official_strategies = get_strategies_list()
-    official_skills = get_soft_skills_list()
-
-    # Identificar las claves de las semanas (semana_1..4, semana 1..4, etc.)
-    sorted_week_keys = []
-    for k in nested_plan.keys():
-        nums = re.findall(r"\d+", str(k))
-        if nums:
-            sorted_week_keys.append((int(nums[0]), k))
-        else:
-            sorted_week_keys.append((999, k))
-    sorted_week_keys.sort(key=lambda x: x[0])
-
-    week_items = []
-    if sorted_week_keys:
-        for _, wk in sorted_week_keys[:4]:
-            week_items.append(nested_plan[wk])
-    else:
-        week_items = list(nested_plan.values())[:4]
-
-    start_sem_num = (month_number - 1) * 4 + 1
-
-    for idx in range(1, 5):
-        sem_data = week_items[idx - 1] if idx - 1 < len(week_items) and isinstance(week_items[idx - 1], dict) else {}
-        sem_curr_num = start_sem_num + idx - 1
-
-        # 1. Copiar primero todos los pares literales primitivos
-        for k, v in sem_data.items():
-            if not isinstance(v, (dict, list)):
-                flat[str(k)] = str(v).strip()
-
-        # 2. Extraer o normalizar Tema-Subtemas
-        tema_val = None
-        for k, v in sem_data.items():
-            if isinstance(v, str) and ("tema" in k.lower() or "subtema" in k.lower()):
-                tema_val = v.strip()
-                break
-        if not tema_val:
-            tema_val = flat.get(f"Tema-Subtemas{idx}", f"Unidad Temática Semana {sem_curr_num}")
-        flat[f"Tema-Subtemas{idx}"] = tema_val
-
-        # 3. Extraer o normalizar Resultado de Aprendizaje
-        ra_val = None
-        for k, v in sem_data.items():
-            if isinstance(v, str) and ("resultado" in k.lower() or "aprendizaje" in k.lower()):
-                ra_val = v.strip()
-                break
-        if not ra_val:
-            ra_val = flat.get(f"Resultados_aprendizaje{idx}", f"Aplica los conceptos y técnicas de la semana {sem_curr_num} en la resolución de problemas prácticos.")
-        flat[f"Resultados_aprendizaje{idx}"] = ra_val
-
-        # 4. Estrategias Metodológicas (Metodo{idx}.1 a Metodo{idx}.5)
-        found_methods = []
-        for k, v in sem_data.items():
-            if isinstance(v, list) and ("metodo" in k.lower() or "estrategia" in k.lower()):
-                found_methods.extend([str(item).strip() for item in v if item])
-            elif isinstance(v, str) and ("metodo" in k.lower() or "método" in k.lower() or "estrategia" in k.lower()):
-                found_methods.append(v.strip())
-        for m_idx in range(1, 6):
-            target_key = f"Metodo{idx}.{m_idx}"
-            if target_key not in flat or not flat[target_key]:
-                if m_idx - 1 < len(found_methods) and found_methods[m_idx - 1]:
-                    flat[target_key] = found_methods[m_idx - 1]
-                else:
-                    cat_idx = (sem_curr_num * 5 + m_idx) % len(official_strategies) if official_strategies else 0
-                    flat[target_key] = official_strategies[cat_idx] if official_strategies else "Clase expositiva"
-
-        # 5. Habilidades Blandas (Habilidad{idx}.1 a Habilidad{idx}.3)
-        found_skills = []
-        for k, v in sem_data.items():
-            if isinstance(v, list) and ("habilidad" in k.lower() or "skill" in k.lower()):
-                found_skills.extend([str(item).strip() for item in v if item])
-            elif isinstance(v, str) and "habilidad" in k.lower():
-                found_skills.append(v.strip())
-        for h_idx in range(1, 4):
-            target_key = f"Habilidad{idx}.{h_idx}"
-            if target_key not in flat or not flat[target_key]:
-                if h_idx - 1 < len(found_skills) and found_skills[h_idx - 1]:
-                    flat[target_key] = found_skills[h_idx - 1]
-                else:
-                    cat_idx = (sem_curr_num * 3 + h_idx) % len(official_skills) if official_skills else 0
-                    flat[target_key] = official_skills[cat_idx] if official_skills else "Responsabilidad"
-
-        # 6. Actividades Pedagógicas (Inicio, Desarrollo, Final, Autónoma)
-        act_dict: Dict[str, str] = {}
-        for k, v in sem_data.items():
-            if isinstance(v, dict):
-                for sub_k, sub_v in v.items():
-                    act_dict[f"{k}_{sub_k}".lower()] = str(sub_v).strip()
-                    act_dict[sub_k.lower()] = str(sub_v).strip()
-            elif isinstance(v, str):
-                act_dict[k.lower()] = v.strip()
-
-        # a) Actividad de Inicio
-        act_ini_val = None
-        for k, v in act_dict.items():
-            if any(term in k for term in ["act_ini", "act_inicio", "inicio", "apertura", "activacion"]):
-                nums = re.findall(r"\d+", k)
-                if not nums or int(nums[-1]) in [idx, sem_curr_num]:
-                    if v and v.strip():
-                        act_ini_val = v.strip()
-                        break
-        if not act_ini_val or not act_ini_val.strip():
-            raw_f = flat.get(f"Act_ini{idx}", "")
-            act_ini_val = raw_f.strip() if raw_f else ""
-        if not act_ini_val or not act_ini_val.strip():
-            act_ini_val = f"Presentación motivacional y activación de saberes previos sobre {tema_val} (15 minutos)."
-        flat[f"Act_ini{idx}"] = act_ini_val.strip()
-
-        # b) Actividad de Desarrollo
-        act_des_val = None
-        for k, v in act_dict.items():
-            if any(term in k for term in ["act_des", "act_desarrollo", "desarrollo", "trabajo_practico", "taller", "laboratorio"]):
-                nums = re.findall(r"\d+", k)
-                if not nums or int(nums[-1]) in [idx, sem_curr_num]:
-                    if v and v.strip():
-                        act_des_val = v.strip()
-                        break
-        if not act_des_val or not act_des_val.strip():
-            raw_f = flat.get(f"Act_des{idx}", "")
-            act_des_val = raw_f.strip() if raw_f else ""
-        if not act_des_val or not act_des_val.strip():
-            act_des_val = f"Exposición dialogada de los fundamentos y resolución guiada de ejercicios/práctica sobre {tema_val} (150 minutos)."
-        flat[f"Act_des{idx}"] = act_des_val.strip()
-
-        # c) Actividad Final
-        act_fin_val = None
-        for k, v in act_dict.items():
-            if any(term in k for term in ["act_fin", "act_cierre", "cierre", "final", "sintesis", "evaluacion"]):
-                nums = re.findall(r"\d+", k)
-                if not nums or int(nums[-1]) in [idx, sem_curr_num]:
-                    if v and v.strip():
-                        act_fin_val = v.strip()
-                        break
-        if not act_fin_val or not act_fin_val.strip():
-            raw_f = flat.get(f"Act_fin{idx}", "")
-            act_fin_val = raw_f.strip() if raw_f else ""
-        if not act_fin_val or not act_fin_val.strip():
-            act_fin_val = f"Evaluación formativa, retroalimentación grupal y síntesis de los conceptos clave sobre {tema_val} (30 minutos)."
-        flat[f"Act_fin{idx}"] = act_fin_val.strip()
-
-        # d) Actividad Autónoma
-        act_aut_val = None
-        for k, v in act_dict.items():
-            if any(term in k for term in ["act_aut", "act_autonoma", "autonoma", "independiente", "tarea"]):
-                nums = re.findall(r"\d+", k)
-                if not nums or int(nums[-1]) in [idx, sem_curr_num]:
-                    if v and v.strip():
-                        act_aut_val = v.strip()
-                        break
-        if not act_aut_val or not act_aut_val.strip():
-            raw_f = flat.get(f"Act_aut{idx}", "")
-            act_aut_val = raw_f.strip() if raw_f else ""
-        if not act_aut_val or not act_aut_val.strip():
-            act_aut_val = f"Lectura comprensiva, resolución de problemas prácticos y elaboración de un organizador gráfico sobre {tema_val}."
-        flat[f"Act_aut{idx}"] = act_aut_val.strip()
-
-    return flat
+        raise ValueError("El modelo devolvió un JSON incompleto o inválido.")
 
 
 def generate_single_month_ai(
     api_key: str,
     pea_content: str,
     month_number: int,
-    asignatura: str = "Sistemas Digitales",
-    complexity: str = "Intermedio (Aplicar y Analizar)",
-    methodology: str = "Aprendizaje Basado en Problemas / Prácticas de Laboratorio",
-    modality: str = "Presencial",
-    special_instructions: str = "",
-    model_name: str = DEFAULT_MODEL,
-    provider: str = "Google Gemini"
-) -> Dict[str, str]:
-    """Genera la planificación correspondiente a un mes específico (4 semanas)."""
-    if not api_key or not api_key.strip():
-        raise ValueError(f"Debe ingresar una API Key válida para el proveedor {provider}.")
-
-    clean_key = api_key.strip()
-
-    strategies = get_strategies_list()
-    skills = get_soft_skills_list()
-    strat_str = ", ".join(strategies) if strategies else "Clase expositiva, Prácticas de laboratorio, Aprendizaje colaborativo, Simulación, Taller"
-    skills_str = ", ".join(skills) if skills else "Pensamiento crítico, Trabajo en equipo, Creatividad, Comunicación, Análisis"
-
-    start_w = (month_number - 1) * 4 + 1
-    w2 = start_w + 1
-    w3 = start_w + 2
-    w4 = start_w + 3
-
-    # Recorte prudente del PEA si es muy extenso, para no saturar tokens por minuto
-    content_to_send = pea_content
-    if len(pea_content) > 30000:
-        # Si tiene más de 30KB, buscar si hay secciones por semana o enviar los primeros 25KB
-        content_to_send = pea_content[:25000] + "\n\n...[Contenido curricular complementario]..."
-
-    prompt = PROMPT_TEMPLATE_MONTH.format(
-        pea_content=content_to_send,
-        month_number=month_number,
-        start_week=start_w,
-        end_week=w4,
-        w2=w2,
-        w3=w3,
-        w4=w4,
-        asignatura=asignatura,
-        complexity=complexity,
-        methodology=methodology,
-        modality=modality,
-        special_instructions=special_instructions if special_instructions else "Planificación semestral rigurosa acorde al PEA",
-        strategies_catalog=strat_str,
-        skills_catalog=skills_str
-    )
-
-    # Si se usa un proveedor distinto a Google Gemini (Groq, OpenRouter, OpenAI, Anthropic)
-    if provider != "Google Gemini":
-        try:
-            raw_text = call_provider_api(
-                provider=provider,
-                api_key=clean_key,
-                model_name=model_name,
-                system_prompt=SYSTEM_INSTRUCTION_SEMESTRE,
-                user_prompt=prompt
-            )
-            if not raw_text:
-                raise ValueError(f"La respuesta de {provider} vino vacía.")
-            nested_dict = clean_json_response(raw_text)
-            flat_dict = flatten_monthly_plan(nested_dict, month_number=month_number)
-            return flat_dict
-        except Exception as e_prov:
-            raise RuntimeError(f"Error al generar Mes {month_number} con {provider} ({model_name}): {e_prov}")
-
-    # Para Google Gemini: bucle de modelos a intentar con respaldo automático
-    raw_models = [model_name] + [m for m in VERIFIED_FREE_MODELS if m != model_name]
-    models_to_try = [m for m in raw_models if m not in DEPRECATED_OR_RESTRICTED_MODELS]
-
-    attempt_errors = []
-
-    for current_model in models_to_try:
-        try:
-            raw_text = ""
-            if GENAI_SDK == "google-genai":
-                from google import genai
-                from google.genai import types
-                client = genai.Client(api_key=clean_key)
-                response = client.models.generate_content(
-                    model=current_model,
-                    contents=prompt,
-                    config=types.GenerateContentConfig(
-                        system_instruction=SYSTEM_INSTRUCTION_SEMESTRE,
-                        response_mime_type="application/json",
-                        temperature=0.3,
-                    )
-                )
-                raw_text = response.text
-            elif GENAI_SDK == "legacy":
-                import google.generativeai as legacy_genai
-                legacy_genai.configure(api_key=clean_key)
-                model = legacy_genai.GenerativeModel(
-                    model_name=current_model,
-                    system_instruction=SYSTEM_INSTRUCTION_SEMESTRE,
-                    generation_config={
-                        "response_mime_type": "application/json",
-                        "temperature": 0.3,
-                    }
-                )
-                response = model.generate_content(prompt)
-                raw_text = response.text
-
-            if not raw_text:
-                raise ValueError(f"La respuesta del modelo '{current_model}' vino vacía.")
-
-            nested_dict = clean_json_response(raw_text)
-            flat_dict = flatten_monthly_plan(nested_dict, month_number=month_number)
-            return flat_dict
-
-        except Exception as e:
-            attempt_errors.append(f"[{current_model}: {e}]")
-            continue
-
-    detailed_errors = " -> ".join(attempt_errors)
-    raise RuntimeError(f"Error al generar Mes {month_number} con Gemini. Intentos realizados:\n{detailed_errors}")
-
-
-def generate_full_semester_ai(
-    api_key: str,
-    pea_content: str,
-    calendar_dates: Dict[int, List[Dict[str, str]]],
-    asignatura: str = "Sistemas Digitales",
+    asignatura: str = "Asignatura del PEA",
     complexity: str = "Intermedio (Aplicar y Analizar)",
     methodology: str = "Aprendizaje Basado en Problemas / Prácticas de Laboratorio",
     modality: str = "Presencial",
     special_instructions: str = "",
     model_name: str = DEFAULT_MODEL,
     provider: str = "Google Gemini",
-    progress_callback: Optional[Callable[[int, str], None]] = None
+    router: Optional[ModelRouter] = None,
+    completed: Optional[Dict[str, str]] = None,
+    on_model: Optional[Callable[[int, str], None]] = None,
+    on_week_complete: Optional[Callable[[int, str], None]] = None,
+    week_requirements: Optional[Dict[int, Dict[str, str]]] = None,
+) -> Dict[str, str]:
+    """Genera la planificación correspondiente a un mes específico (4 semanas)."""
+    if not api_key or not api_key.strip():
+        raise ValueError(f"Debe ingresar una API Key válida para el proveedor {provider}.")
+
+    strategies = get_strategies_list() or [
+        "Clase expositiva", "Prácticas de laboratorio", "Aprendizaje colaborativo", "Simulación", "Taller"
+    ]
+    skills = get_soft_skills_list() or [
+        "Pensamiento crítico", "Trabajo en equipo", "Creatividad", "Comunicación", "Análisis"
+    ]
+    start_week = (month_number - 1) * 4 + 1
+    curriculum = pea_content
+    first_unit = CURRICULAR_UNIT.search(pea_content)
+    if first_unit:
+        end = END_CURRICULUM.search(pea_content, first_unit.end())
+        if end:
+            curriculum = pea_content[first_unit.start():end.start()].strip()
+    week_sources = extract_week_sources(curriculum)
+    unit_sources = extract_unit_sources(curriculum) if len(week_sources) < 16 else {}
+    router = router or ModelRouter(provider, api_key, [model_name])
+    requirements = week_requirements or {}
+    authored = {}
+    structured_sources = {}
+    for slot in range(1, 5):
+        week = start_week + slot - 1
+        row = requirements.get(week)
+        if not row:
+            continue
+        topic_key, result_key = curricular_fields(slot)
+        fixed = {topic_key: row["temas"], result_key: row["resultado"]}
+        development = [row[key] for key in ("docencia", "practica") if row.get(key)]
+        if development:
+            if row.get("evidencia"):
+                development.append(f"Evidencia del PEA: {row['evidencia']}")
+            fixed[f"Act_des{slot}"] = "\n\n".join(development)
+        if row.get("autonoma"):
+            fixed[f"Act_aut{slot}"] = row["autonoma"]
+        authored[slot] = fixed
+        structured_sources[week] = "\n".join(f"{key}: {value}" for key, value in row.items())
+
+    def source_for(week: int) -> str:
+        return structured_sources.get(week) or week_sources.get(week) or unit_sources.get(week, curriculum)
+
+    def validate_candidate(block, slot: int):
+        fixed = authored.get(slot)
+        if fixed and isinstance(block, dict):
+            block = {**block, **fixed}
+        return validate_week(block, slot, source_for(start_week + slot - 1), curriculum, fixed)
+
+    def request_weeks(slots: List[int], feedback: str = "", strict: bool = False,
+                      retained: Optional[Dict[str, Any]] = None):
+        weeks = [start_week + slot - 1 for slot in slots]
+        retained = retained or {}
+        schema = {}
+        for slot, week in zip(slots, weeks):
+            fixed = authored.get(slot, {})
+            schema[f"semana_{slot}"] = {
+                key: f"Texto de la semana {week}" for key in week_fields(slot)
+                if key not in retained and key not in fixed
+            }
+            if not fixed and "referencias_pea" not in retained:
+                schema[f"semana_{slot}"]["referencias_pea"] = {
+                    key: "Frase literal del tema o resultado en el PEA"
+                    for key in curricular_fields(slot)
+                }
+        blocks = [
+            f"Semana {week} del semestre:\n{compact_curriculum(source_for(week))}"
+            for week in weeks if week in structured_sources or week in week_sources
+        ]
+        pending_sources = {}
+        for week in weeks:
+            if week not in structured_sources and week not in week_sources:
+                pending_sources.setdefault(source_for(week), []).append(week)
+        for block, related_weeks in pending_sources.items():
+            blocks.append(f"Contenido curricular para las semanas {related_weeks}:\n{compact_curriculum(block)}")
+        source = "\n\n".join(blocks)
+        confirmed = ""
+        if retained:
+            topic_and_result = {key: retained[key] for key in curricular_fields(slots[0])}
+            confirmed = (
+                "Tema y resultado ya verificados. Vincula cada consigna pedida con estos conceptos: "
+                + json.dumps(topic_and_result, ensure_ascii=False)
+            )
+        prompt = f"""
+Asignatura: {asignatura}
+Mes: {month_number}. Semanas del semestre solicitadas: {weeks}.
+Complejidad: {complexity}. Metodología: {methodology}. Modalidad: {modality}.
+Instrucciones del docente: {special_instructions or 'Seguir el PEA.'}
+Estrategias: {', '.join(strategies)}
+Habilidades: {', '.join(skills)}
+
+Usa el bloque específico de cada semana cuando esté disponible. Si recibes el
+contenido curricular general, identifica primero la fila o sección de cada semana.
+No uses actividades, temas o resultados asignados a otra semana en el PEA.
+Si el esquema omite algún campo, se incorporará directamente del PEA.
+Las consignas de inicio y cierre deben acompañar las actividades y evidencias indicadas.
+<pea>
+{source}
+</pea>
+
+Devuelve las claves de este esquema con los datos reales:
+{json.dumps(schema, ensure_ascii=False, separators=(',', ':'))}
+
+{feedback}
+{confirmed}
+"""
+        def validate_response(response):
+            if not isinstance(response, dict):
+                raise ValueError("Se esperaba un objeto JSON.")
+            if strict:
+                slot = slots[0]
+                block_key = f"semana_{slot}"
+                block = response.get(block_key)
+                if retained and isinstance(block, dict):
+                    block = {**block, **retained}
+                    response = {**response, block_key: block}
+                _, issues = validate_candidate(block, slot)
+                if issues:
+                    raise ValueError(", ".join(issues))
+            return response
+
+        return router.request(
+            SYSTEM_INSTRUCTION_SEMESTRE, prompt, validate_response,
+            notify=(lambda model: on_model(weeks[0], model)) if on_model else None,
+            split_on_truncation=len(slots) > 1,
+        )
+
+    monthly_data = completed if completed is not None else {}
+    pending = [slot for slot in range(1, 5) if not all(key in monthly_data for key in week_fields(slot))]
+    if not pending:
+        return monthly_data
+    repairs = []
+
+    def collect(slots: List[int]) -> None:
+        try:
+            monthly_plan, used_model = request_weeks(slots)
+        except TruncatedModelResponse:
+            middle = len(slots) // 2
+            collect(slots[:middle])
+            collect(slots[middle:])
+            return
+        except RuntimeError as exc:
+            weeks = [start_week + slot - 1 for slot in slots]
+            raise RuntimeError(f"Mes {month_number}, semanas {weeks}: {exc}") from exc
+        for slot in slots:
+            week = start_week + slot - 1
+            block = monthly_plan.get(f"semana_{slot}")
+            values, issues = validate_candidate(block, slot)
+            if issues:
+                repairs.append((slot, issues, block, values))
+            else:
+                monthly_data.update(values)
+                if on_week_complete:
+                    on_week_complete(week, used_model)
+
+    collect(pending)
+
+    for slot, issues, block, values in repairs:
+        week = start_week + slot - 1
+        faulty = {issue.split(":", 1)[0] for issue in issues}
+        activity_keys = {f"{activity}{slot}" for activity in ACTIVITY_FIELDS}
+        retained = {}
+        if faulty <= activity_keys:
+            retained = {key: value for key, value in values.items() if key not in faulty}
+            refs = block.get("referencias_pea")
+            retained["referencias_pea"] = {
+                key: refs[key] for key in curricular_fields(slot) if isinstance(refs, dict) and key in refs
+            }
+        try:
+            retry, used_model = request_weeks(
+                [slot],
+                "Corrige los campos observados y devuelve exactamente las claves del esquema: " + ", ".join(issues),
+                strict=True,
+                retained=retained,
+            )
+        except RuntimeError as exc:
+            raise RuntimeError(f"Semana {week} (mes {month_number}): {exc}") from exc
+        values, _ = validate_candidate(retry[f"semana_{slot}"], slot)
+        monthly_data.update(values)
+        if on_week_complete:
+            on_week_complete(week, used_model)
+    return monthly_data
+
+
+def generate_full_semester_ai(
+    api_key: str,
+    pea_content: str,
+    calendar_dates: Dict[int, List[Dict[str, str]]],
+    asignatura: str = "Asignatura del PEA",
+    complexity: str = "Intermedio (Aplicar y Analizar)",
+    methodology: str = "Aprendizaje Basado en Problemas / Prácticas de Laboratorio",
+    modality: str = "Presencial",
+    special_instructions: str = "",
+    model_name: str = DEFAULT_MODEL,
+    provider: str = "Google Gemini",
+    progress_callback: Optional[Callable[[int, str], None]] = None,
+    candidate_models: Optional[List[str]] = None,
+    checkpoint: Optional[Dict[int, Dict[str, Any]]] = None,
+    model_log: Optional[Dict[int, str]] = None,
+    availability: Optional[ModelAvailability] = None,
+    week_requirements: Optional[Dict[int, Dict[str, str]]] = None,
 ) -> Dict[int, Dict[str, Any]]:
     """
     Genera secuencialmente los 4 meses del semestre (16 semanas en total),
     inyectando las fechas calculadas y reportando progreso.
     Soporta múltiples proveedores de IA (Gemini, Groq, OpenRouter, OpenAI, Anthropic).
     """
-    all_months_data = {}
+    all_months_data = checkpoint if checkpoint is not None else {}
+    router = ModelRouter(
+        provider, api_key, candidate_models if candidate_models is not None else [model_name], availability,
+    )
+
+    def report_model(week: int, model: str) -> None:
+        if progress_callback:
+            month = (week - 1) // 4 + 1
+            progress_callback(month, f"Procesando Mes {month} desde la semana {week} con {provider} · {model}.")
+
+    def record_model(week: int, model: str) -> None:
+        if model_log is not None:
+            model_log[week] = model
 
     for m in [1, 2, 3, 4]:
         if progress_callback:
@@ -770,7 +909,12 @@ def generate_full_semester_ai(
             modality=modality,
             special_instructions=special_instructions,
             model_name=model_name,
-            provider=provider
+            provider=provider,
+            router=router,
+            completed=all_months_data.setdefault(m, {}),
+            on_model=report_model,
+            on_week_complete=record_model,
+            week_requirements=week_requirements,
         )
 
         m_dates = calendar_dates.get(m, [])
@@ -788,7 +932,7 @@ def generate_full_semester_ai(
 def generate_plan_mensual_ai(
     api_key: str,
     unit_content: str,
-    asignatura: str = "Sistemas Digitales",
+    asignatura: str = "Asignatura del PEA",
     complexity: str = "Intermedio (Aplicar y Analizar)",
     methodology: str = "Aprendizaje Basado en Problemas / Aula Invertida",
     modality: str = "Presencial",

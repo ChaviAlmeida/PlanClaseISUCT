@@ -8,9 +8,11 @@ import io
 import os
 import sys
 import re
+from textwrap import wrap
 from typing import Dict, Any, Optional, List
 import openpyxl
-from openpyxl.styles import Font, PatternFill, Alignment, Border, Side
+from openpyxl.styles import Font, PatternFill, Alignment
+from openpyxl.worksheet.hyperlink import Hyperlink
 from catalog_service import get_catalogs
 
 
@@ -58,12 +60,32 @@ def build_tag_lookup(ai_data: Dict[str, Any]) -> Dict[str, str]:
     return lookup
 
 
+ACTIVITY_ROWS = (29, 46, 63, 80)
+ADMINISTRATIVE_CELLS = {
+    "carrera": "C2",
+    "asignatura": "E2",
+    "docente": "C3",
+    "horas_semanales": "E3",
+    "titulo_3": "C4",
+    "titulo_4": "E4",
+    "periodo_lectivo": "C5",
+    "periodo_academico": "E5",
+    "paralelo": "C6",
+    "jornada": "E6",
+    "tutoria_lugar": "C83",
+    "tutoria_horario": "E83",
+    "aprobado_por": "D89",
+}
+
+
 def populate_month_sheet(
     ws,
     month_number: int,
     month_ai_data: Dict[str, Any],
     metadata: Optional[Dict[str, Any]] = None,
-    valores_dict: Optional[Dict[str, str]] = None
+    valores_dict: Optional[Dict[str, str]] = None,
+    *,
+    clear_administrative: bool = False,
 ):
     """
     Rellena una hoja mensual (clonada de PLAN MENSUAL) para el mes indicado (1, 2, 3 o 4).
@@ -129,47 +151,23 @@ def populate_month_sheet(
                                 break
                 cell.value = new_val
 
-    # 6. Actualizar metadatos administrativos de cabecera y pie de página
+    # Limpia el ejemplo de la plantilla antes de insertar los datos autorizados.
+    if clear_administrative:
+        for address in (*ADMINISTRATIVE_CELLS.values(), "B89"):
+            ws[address].value = None
     if metadata:
-        if metadata.get("carrera"):
-            ws["C2"].value = str(metadata["carrera"])
-        if metadata.get("asignatura"):
-            ws["E2"].value = str(metadata["asignatura"])
+        for key, address in ADMINISTRATIVE_CELLS.items():
+            if metadata.get(key):
+                value = str(metadata[key])
+                ws[address].value = value.strip() if key in {"docente", "aprobado_por"} else value
         if metadata.get("docente"):
-            doc_str = str(metadata["docente"]).strip()
-            ws["C3"].value = doc_str
-            # En la firma B89:
-            doc_formatted = doc_str if any(doc_str.lower().startswith(p) for p in ["ing.", "lic.", "dr.", "msc.", "mtr."]) else f"Ing. {doc_str}"
-            ws["B89"].value = doc_formatted
-        if metadata.get("horas_semanales"):
-            ws["E3"].value = str(metadata["horas_semanales"])
-        if metadata.get("titulo_3"):
-            ws["C4"].value = str(metadata["titulo_3"])
-        if metadata.get("titulo_4"):
-            ws["E4"].value = str(metadata["titulo_4"])
-        if metadata.get("periodo_lectivo"):
-            ws["C5"].value = str(metadata["periodo_lectivo"])
-        if metadata.get("periodo_academico"):
-            ws["E5"].value = str(metadata["periodo_academico"])
-        if metadata.get("paralelo"):
-            ws["C6"].value = str(metadata["paralelo"])
-        if metadata.get("jornada"):
-            ws["E6"].value = str(metadata["jornada"])
-        if metadata.get("tutoria_lugar"):
-            ws["C83"].value = str(metadata["tutoria_lugar"])
-        if metadata.get("tutoria_horario"):
-            ws["E83"].value = str(metadata["tutoria_horario"])
-        if metadata.get("aprobado_por"):
-            ws["D89"].value = str(metadata["aprobado_por"]).strip()
+            docente = ws["C3"].value
+            prefixes = ("ing.", "lic.", "dr.", "msc.", "mtr.")
+            ws["B89"].value = docente if docente.lower().startswith(prefixes) else f"Ing. {docente}"
 
     # 7. Blindaje estricto de casillas de actividades: garantizar 0 celdas en blanco
-    activity_grid = [
-        (29, 30, 1),  # Semana 1
-        (46, 47, 2),  # Semana 2
-        (63, 64, 3),  # Semana 3
-        (80, 81, 4),  # Semana 4
-    ]
-    for r_act, r_aut, w_loc in activity_grid:
+    for w_loc, r_act in enumerate(ACTIVITY_ROWS, start=1):
+        r_aut = r_act + 1
         w_global_num = start_w + w_loc - 1
         tema_w = month_ai_data.get(f"Tema-Subtemas{w_loc}")
         if not tema_w or not str(tema_w).strip():
@@ -206,17 +204,8 @@ def populate_month_sheet(
                 cell.value = cleaned_val if cleaned_val else None
 
 
-def create_rubrica_sheet(wb: openpyxl.Workbook, rubrica_path: str = "Rubrica.md") -> openpyxl.worksheet.worksheet.Worksheet:
-    """
-    Crea la hoja 'RÚBRICA' inmediatamente después de MES 4.
-    Estructura la rúbrica de evaluación para actividades autónomas y asincrónicas (10 puntos)
-    basada en Rubrica.md con formato y estilos institucionales.
-    """
-    if "RÚBRICA" in wb.sheetnames:
-        ws = wb["RÚBRICA"]
-    else:
-        ws = wb.create_sheet(title="RÚBRICA")
-
+def load_rubric_criteria(rubrica_path: str) -> List[Dict[str, str]]:
+    """Carga los criterios y descriptores de la rúbrica institucional."""
     # Datos por defecto basados en Rubrica.md
     criterios_data = [
         {
@@ -282,108 +271,123 @@ def create_rubrica_sheet(wb: openpyxl.Workbook, rubrica_path: str = "Rubrica.md"
         except Exception as e:
             print(f"Aviso al cargar Rubrica.md: {e}. Usando rúbrica base.")
 
-    # Estilos institucionales
-    thin_border = Border(
-        left=Side(style='thin', color='B0BEC5'),
-        right=Side(style='thin', color='B0BEC5'),
-        top=Side(style='thin', color='B0BEC5'),
-        bottom=Side(style='thin', color='B0BEC5')
-    )
-    title_fill = PatternFill(start_color="1B365D", end_color="1B365D", fill_type="solid")
-    subtitle_fill = PatternFill(start_color="F2F4F4", end_color="F2F4F4", fill_type="solid")
-    header_fill = PatternFill(start_color="2C3E50", end_color="2C3E50", fill_type="solid")
-    total_fill = PatternFill(start_color="EAECEE", end_color="EAECEE", fill_type="solid")
-    alt_fill = PatternFill(start_color="FDFEFE", end_color="FDFEFE", fill_type="solid")
-    even_fill = PatternFill(start_color="F8F9F9", end_color="F8F9F9", fill_type="solid")
+    return criterios_data
 
-    title_font = Font(name="Calibri", size=14, bold=True, color="FFFFFF")
-    subtitle_font = Font(name="Calibri", size=10, italic=True, color="2C3E50")
-    header_font = Font(name="Calibri", size=11, bold=True, color="FFFFFF")
-    body_font = Font(name="Calibri", size=10, color="1C2833")
-    crit_font = Font(name="Calibri", size=11, bold=True, color="1B365D")
-    total_font = Font(name="Calibri", size=11, bold=True, color="1B365D")
 
-    # 1. Título principal (Fila 2)
-    ws.merge_cells("B2:F2")
-    ws["B2"] = "RÚBRICA DE EVALUACIÓN PARA ACTIVIDADES AUTÓNOMAS Y ASINCRÓNICAS"
-    ws["B2"].font = title_font
-    ws["B2"].fill = title_fill
-    ws["B2"].alignment = Alignment(horizontal="center", vertical="center")
-    ws.row_dimensions[2].height = 32
+RUBRIC_EVIDENCE = {
+    "Inicio": {
+        "Contenido": "Identifica los conceptos pertinentes en la respuesta diagnóstica.",
+        "Aplicación": "Relaciona un saber previo con la situación inicial.",
+        "Análisis": "Justifica la respuesta inicial y explicita sus supuestos.",
+        "Organización": "Comunica su idea inicial con claridad y en el formato solicitado.",
+    },
+    "Desarrollo": {
+        "Contenido": "Emplea con precisión los conceptos trabajados durante la actividad.",
+        "Aplicación": "Ejecuta el procedimiento o resuelve el problema y registra los pasos.",
+        "Análisis": "Interpreta los resultados y fundamenta las decisiones tomadas.",
+        "Organización": "Presenta las evidencias del proceso de manera ordenada y verificable.",
+    },
+    "Cierre": {
+        "Contenido": "Sintetiza las ideas clave y responde a la consigna de cierre.",
+        "Aplicación": "Usa lo aprendido para explicar la solución o un caso de transferencia.",
+        "Análisis": "Contrasta su conclusión con las evidencias y reconoce qué debe mejorar.",
+        "Organización": "Presenta la conclusión y la retroalimentación de forma comprensible.",
+    },
+    "Autónoma": {
+        "Contenido": "Entrega un producto completo y pertinente a la consigna.",
+        "Aplicación": "Resuelve de forma independiente la tarea y muestra cómo la realizó.",
+        "Análisis": "Justifica sus decisiones o conclusiones con evidencias de su trabajo.",
+        "Organización": "Cumple el formato y ordena la entrega para que pueda revisarse.",
+    },
+}
 
-    # 2. Subtítulo e instrucciones (Fila 3)
-    ws.merge_cells("B3:F3")
-    ws["B3"] = "Instrumento institucional de evaluación formativa y sumativa para tareas, mapas conceptuales, reportes y actividades asincrónicas (Puntaje Máximo: 10.0 Puntos)."
-    ws["B3"].font = subtitle_font
-    ws["B3"].fill = subtitle_fill
-    ws["B3"].alignment = Alignment(horizontal="center", vertical="center")
-    ws.row_dimensions[3].height = 24
 
-    # 3. Encabezados de tabla (Fila 5)
-    headers = [
-        ("B5", "CRITERIO DE EVALUACIÓN", "center"),
-        ("C5", "MUY BUENO (2.5 pts)", "center"),
-        ("D5", "BUENO (2.0 pts)", "center"),
-        ("E5", "REGULAR (1.5 pts)", "center"),
-        ("F5", "INSATISFACTORIO (0.5 pts)", "center"),
-    ]
-    ws.row_dimensions[5].height = 28
-    for cell_id, h_text, h_align in headers:
-        c = ws[cell_id]
-        c.value = h_text
-        c.font = header_font
-        c.fill = header_fill
-        c.alignment = Alignment(horizontal=h_align, vertical="center", wrap_text=True)
-        c.border = thin_border
+def set_internal_link(cell, sheet_name: str, coordinate: str, tooltip: str) -> None:
+    """Crea un hipervínculo interno que Excel puede seguir sin red."""
+    target = openpyxl.utils.quote_sheetname(sheet_name)
+    cell.hyperlink = Hyperlink(ref=cell.coordinate, location=f"{target}!{coordinate}", tooltip=tooltip)
 
-    # 4. Filas de Criterios (Fila 6 en adelante)
-    cur_r = 6
-    for idx, item in enumerate(criterios_data):
-        row_fill = even_fill if idx % 2 == 1 else alt_fill
-        ws.row_dimensions[cur_r].height = 65
 
-        cells = [
-            ("B", item["criterio"], crit_font, Alignment(horizontal="center", vertical="center", wrap_text=True)),
-            ("C", item["muy_bueno"], body_font, Alignment(horizontal="left", vertical="center", wrap_text=True)),
-            ("D", item["bueno"], body_font, Alignment(horizontal="left", vertical="center", wrap_text=True)),
-            ("E", item["regular"], body_font, Alignment(horizontal="left", vertical="center", wrap_text=True)),
-            ("F", item["insatisfactorio"], body_font, Alignment(horizontal="left", vertical="center", wrap_text=True)),
-        ]
-        for col_letter, val, font, align in cells:
-            cell = ws[f"{col_letter}{cur_r}"]
-            cell.value = val
-            cell.font = font
-            cell.fill = row_fill
-            cell.alignment = align
-            cell.border = thin_border
+def add_month_rubrics(wb, month_sheet, month: int, month_data, criteria):
+    """Añade cuatro rúbricas por semana y enlaza cada actividad con su sección."""
+    ws = wb.create_sheet(title=f"RÚBRICAS MES {month}")
+    dark = PatternFill("solid", fgColor="1B365D")
+    light = PatternFill("solid", fgColor="EDF3F8")
+    white = Font(name="Calibri", size=11, bold=True, color="FFFFFF")
+    link_font = Font(name="Calibri", size=11, color="0563C1", underline="single")
+    wrap_top = Alignment(vertical="top", wrap_text=True)
+    widths = (21, 39, 34, 34, 34, 34)
+    for column, width in enumerate(widths, start=1):
+        ws.column_dimensions[openpyxl.utils.get_column_letter(column)].width = width
+    ws.sheet_view.showGridLines = False
 
-        cur_r += 1
+    row = 1
+    for local_week, activity_row in enumerate(ACTIVITY_ROWS, start=1):
+        week = (month - 1) * 4 + local_week
+        link = month_sheet[f"E{activity_row}"]
+        link.value = f"Ver rúbricas de la semana {week}"
+        link.font = link_font
+        month_sheet[f"E{activity_row - 1}"].value = "INSTRUMENTOS DE EVALUACIÓN"
+        set_internal_link(link, ws.title, f"A{row}", f"Rúbricas de la semana {week}")
 
-    # 5. Fila de Total (Fila final)
-    ws.row_dimensions[cur_r].height = 26
-    c_tot_label = ws[f"B{cur_r}"]
-    c_tot_label.value = "PUNTAJE MÁXIMO TOTAL"
-    c_tot_label.font = total_font
-    c_tot_label.fill = total_fill
-    c_tot_label.alignment = Alignment(horizontal="center", vertical="center")
-    c_tot_label.border = thin_border
+        activities = (
+            ("Inicio", "de inicio", f"B{activity_row}"),
+            ("Desarrollo", "de desarrollo", f"C{activity_row}"),
+            ("Cierre", "de cierre", f"D{activity_row}"),
+            ("Autónoma", "autónoma", f"C{activity_row + 1}"),
+        )
+        for phase, activity_name, address in activities:
+            activity = month_sheet[address]
+            title = f"Semana {week} · Actividad {activity_name}"
+            set_internal_link(activity, ws.title, f"A{row}", f"Ver rúbrica de {phase.lower()}")
+            ws.merge_cells(start_row=row, start_column=1, end_row=row, end_column=5)
+            heading = ws.cell(row, 1, title)
+            heading.font = white
+            heading.fill = dark
+            ws.row_dimensions[row].height = 21
+            back = ws.cell(row, 6, f"Volver a {month_sheet.title}")
+            back.font = link_font
+            set_internal_link(back, month_sheet.title, address, "Volver a la actividad")
 
-    ws.merge_cells(f"C{cur_r}:F{cur_r}")
-    c_tot_val = ws[f"C{cur_r}"]
-    c_tot_val.value = "10.0 PUNTOS (Suma de los 4 criterios de evaluación)"
-    c_tot_val.font = total_font
-    c_tot_val.fill = total_fill
-    c_tot_val.alignment = Alignment(horizontal="center", vertical="center")
-    c_tot_val.border = thin_border
+            context = (
+                f"Actividad: {activity.value or ''}",
+                f"Resultado de aprendizaje: {month_data.get(f'Resultados_aprendizaje{local_week}', '')}",
+            )
+            for offset, content in enumerate(context, start=1):
+                context_row = row + offset
+                ws.merge_cells(start_row=context_row, start_column=1, end_row=context_row, end_column=6)
+                ws.cell(context_row, 1, content).alignment = wrap_top
+                lines = sum(max(1, len(wrap(line, width=175))) for line in content.splitlines())
+                ws.row_dimensions[context_row].height = min(408, max(28, 16 * lines + 6))
 
-    # Anchos de columna
-    ws.column_dimensions["A"].width = 4
-    ws.column_dimensions["B"].width = 24
-    ws.column_dimensions["C"].width = 38
-    ws.column_dimensions["D"].width = 38
-    ws.column_dimensions["E"].width = 38
-    ws.column_dimensions["F"].width = 38
+            headers = ("Criterio", "Evidencia observable", "Muy bueno (2,5)", "Bueno (2)", "Regular (1,5)", "Insatisfactorio (0,5)")
+            for col, label in enumerate(headers, start=1):
+                cell = ws.cell(row + 3, col, label)
+                cell.font = white
+                cell.fill = dark
+                cell.alignment = wrap_top
+            ws.row_dimensions[row + 3].height = 22
 
+            for offset, criterion in enumerate(criteria, start=4):
+                criterion_name = criterion["criterio"]
+                evidence = RUBRIC_EVIDENCE[phase].get(
+                    criterion_name, "Valora este criterio en la evidencia solicitada en la actividad."
+                )
+                entries = (
+                    criterion_name, evidence, criterion["muy_bueno"], criterion["bueno"],
+                    criterion["regular"], criterion["insatisfactorio"],
+                )
+                for col, value in enumerate(entries, start=1):
+                    cell = ws.cell(row + offset, col, value)
+                    cell.alignment = wrap_top
+                    if offset % 2 == 0:
+                        cell.fill = light
+                ws.row_dimensions[row + offset].height = 72
+
+            total_row = row + 4 + len(criteria)
+            ws.cell(total_row, 1, "Puntaje máximo").font = Font(name="Calibri", bold=True)
+            ws.cell(total_row, 2, 2.5 * len(criteria))
+            row = total_row + 2
     return ws
 
 
@@ -391,12 +395,14 @@ def generate_full_semester_excel(
     template_source: Any,
     all_months_data: Dict[int, Dict[str, Any]],
     metadata: Optional[Dict[str, Any]] = None,
-    rubrica_path: str = "Rubrica.md"
+    rubrica_path: str = "Rubrica.md",
+    *,
+    clear_administrative: bool = False,
 ) -> io.BytesIO:
     """
     Genera el Plan Semestral completo de 16 semanas en un solo libro Excel.
     Crea 4 hojas: 'MES 1', 'MES 2', 'MES 3', 'MES 4' clonadas de 'PLAN MENSUAL',
-    genera la hoja 'RÚBRICA' inmediatamente después de MES 4,
+    genera una hoja de rúbricas por mes con vínculos a cada actividad,
     reemplazando todas las etiquetas de las 16 semanas y preservando las 6 hojas de catálogos.
     """
     if template_source is None:
@@ -432,7 +438,9 @@ def generate_full_semester_excel(
     catalogs = get_catalogs()
     valores_dict = catalogs.get("valores", {})
 
-    created_sheets = []
+    criteria = load_rubric_criteria(rubrica_path)
+    plan_sheets = []
+    rubric_sheets = []
 
     # Generar las 4 hojas mensuales: MES 1, MES 2, MES 3, MES 4
     for m in [1, 2, 3, 4]:
@@ -446,20 +454,18 @@ def generate_full_semester_excel(
             month_number=m,
             month_ai_data=m_data,
             metadata=metadata,
-            valores_dict=valores_dict
+            valores_dict=valores_dict,
+            clear_administrative=clear_administrative,
         )
-        created_sheets.append(new_ws)
-
-    # Generar la hoja 'RÚBRICA' institucional para actividades autónomas
-    create_rubrica_sheet(wb, rubrica_path=rubrica_path)
+        plan_sheets.append(new_ws)
+        rubric_sheets.append(add_month_rubrics(wb, new_ws, m, m_data, criteria))
 
     # Eliminar la hoja original 'PLAN MENSUAL'
     wb.remove(base_ws)
 
-    # Reordenar hojas: MES 1, MES 2, MES 3, MES 4, RÚBRICA, seguidas de catálogos
-    catalog_sheets = [s for s in wb.sheetnames if not s.startswith("MES ") and s != "RÚBRICA"]
-    ordered_sheet_names = [f"MES {m}" for m in [1, 2, 3, 4]] + ["RÚBRICA"] + catalog_sheets
-    wb._sheets = [wb[s] for s in ordered_sheet_names if s in wb.sheetnames]
+    output_sheets = plan_sheets + rubric_sheets
+    wb._sheets = output_sheets + [sheet for sheet in wb.worksheets if sheet not in output_sheets]
+    wb.active = 0
 
     output_stream = io.BytesIO()
     wb.save(output_stream)
@@ -469,7 +475,7 @@ def generate_full_semester_excel(
 
 def convert_semester_excel_to_markdown(wb_or_stream: Any) -> str:
     """
-    Convierte el libro de Excel con las 4 hojas mensuales y la RÚBRICA en un documento Markdown estructurado.
+    Convierte el libro de Excel con las hojas mensuales y sus rúbricas en un documento Markdown estructurado.
     Permite auditar visualmente y verificar que no existan etiquetas residuales {{...}}.
     """
     if isinstance(wb_or_stream, io.BytesIO):
@@ -483,7 +489,7 @@ def convert_semester_excel_to_markdown(wb_or_stream: Any) -> str:
         wb = wb_or_stream
 
     md_lines: List[str] = []
-    month_sheets = [s for s in wb.sheetnames if s.startswith("MES ") or s == "RÚBRICA"]
+    month_sheets = [s for s in wb.sheetnames if s.startswith(("MES ", "RÚBRICAS MES ")) or s == "RÚBRICA"]
     if not month_sheets:
         month_sheets = wb.sheetnames[:5]
 

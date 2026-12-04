@@ -4,5 +4,6 @@ echo ========================================================
 echo   Iniciando PlanClase AI (Streamlit + Google Gemini)
 echo ========================================================
 echo.
-python -m streamlit run app.py
-pause
+cd /d "%~dp0"
+python run_app.py
+if errorlevel 1 pause

@@ -1,6 +1,6 @@
 # 📅 PlanClase AI - Automatizador de Planificación Semestral (16 Semanas / 4 Meses) en Excel
 
-Aplicación de escritorio local desarrollada en Python y Streamlit, conectada a la API de **Google Gemini** para transformar documentos curriculares (**PEA** en Word `.docx`, PDF `.pdf` o Excel `.xlsx`) en una **Planificación Semestral Completa (16 Semanas / 4 Meses)** dentro de un único libro de **Excel (.xlsx)** estructurado en 4 pestañas:
+Aplicación de escritorio en Python y Streamlit que convierte un PEA de Word, PDF o Excel en una planificación de 16 semanas. Admite Google Gemini, OpenRouter, Groq, OpenAI y Anthropic. El libro de Excel contiene cuatro pestañas de planificación mensual y una pestaña de rúbricas por mes:
 - **`MES 1`** (Semanas 1 a 4)
 - **`MES 2`** (Semanas 5 a 8)
 - **`MES 3`** (Semanas 9 a 12)
@@ -14,7 +14,8 @@ Aplicación de escritorio local desarrollada en Python y Streamlit, conectada a 
    - Carga cualquier PEA en formato **Word (.docx)**, **PDF (.pdf)** o **Excel (.xlsx)**.
    - Detecta automáticamente el desglose semanal y las unidades temáticas.
 2. **Generación Integral de 16 Semanas (4 Meses)**:
-   - Con un solo clic (`⚡ GENERAR PLANIFICACIÓN COMPLETA`), el sistema procesa los 4 meses encadenados sin truncar texto ni agotar tokens.
+   - El sistema valida las semanas y conserva el avance de la sesión si es necesario reanudar con otro modelo o proveedor.
+   - Para las tablas semanales identificadas en Word, conserva las actividades y evidencias del PEA.
 3. **Catálogos Oficiales Institucionales**:
    - Vinculado a `Plantilla.xlsx`: selecciona **5 Estrategias Metodológicas** y **3 Habilidades Blandas** oficiales por semana desde las hojas `ESTRATEGIA` y `HABILIDAD BLANDA`.
    - Asigna los textos oficiales de la hoja `VALORES` para cada una de las 16 semanas:
@@ -24,8 +25,8 @@ Aplicación de escritorio local desarrollada en Python y Streamlit, conectada a 
      - Mes 4: Integridad, Solidaridad, Pertenencia, Perseverancia.
 4. **Cálculo Automático de Calendario**:
    - Ingresas el lunes de inicio del semestre y el sistema calcula los 16 intervalos de lunes a viernes automáticamente.
-5. **Multi-Usuario y 100% Personalizable**:
-   - Cada docente puede subir su propio PEA, su propia plantilla institucional y editar sus datos de cabecera (Carrera, Asignatura, Docente, Paralelo, Horas semanales).
+5. **Plantilla y cabecera editables**:
+   - Cada docente puede subir su PEA y su plantilla institucional. Los campos de cabecera empiezan en blanco y se completan de forma opcional.
 6. **Ejecutable de Escritorio Autónomo (.exe)**:
    - Incluye versión ejecutable (`PlanClaseAI.exe`) y paquete portátil (`PlanClaseAI_Portable_Windows.zip`) para compartir con cualquier docente sin que necesite instalar Python.
 
@@ -34,15 +35,16 @@ Aplicación de escritorio local desarrollada en Python y Streamlit, conectada a 
 ## ▶️ Opciones para Ejecutar la Aplicación
 
 ### Opción 1: Ejecutable de Escritorio (.exe)
-Ve a la carpeta `dist\PlanClaseAI\` y haz doble clic en **`PlanClaseAI.exe`**.
-*(O comparte el archivo `PlanClaseAI_Portable_Windows.zip` con otros docentes)*.
+Descarga y extrae el paquete de [versiones de GitHub](https://github.com/ChaviAlmeida/PlanClaseISUCT/releases) y abre **`PlanClaseAI.exe`** desde la carpeta extraída. Para compilarlo localmente, ejecuta `python build_exe.py`.
 
 ### Opción 2: Con doble clic en Windows
 Haz doble clic sobre el archivo **`iniciar_app.bat`** o **`Lanzador_PlanClaseAI.vbs`** (este último inicia sin ventana negra de consola).
 
 ### Opción 3: Desde la terminal / PowerShell
 ```powershell
-python -m streamlit run app.py
+python run_app.py
 ```
 
-La aplicación se abrirá en tu navegador web en `http://localhost:8501`.
+La aplicación se abrirá en `http://127.0.0.1:8501`. El lanzador cierra el servidor al cerrar la última pestaña.
+
+El [planificador por sesión](class_planner/README.md) se ejecuta por separado desde `class_planner/`.

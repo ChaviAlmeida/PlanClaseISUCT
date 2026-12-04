@@ -4,31 +4,31 @@ Basado en Plantilla.xlsx, catálogos institucionales y Google Gemini.
 Soporta carga de PEA en Word (.docx), PDF (.pdf) y Excel (.xlsx).
 """
 
-import io
+import hashlib
 import os
 import re
 from datetime import datetime, timedelta
+from pathlib import Path
 import streamlit as st
 from dotenv import load_dotenv
 
 load_dotenv()
 
-from pea_parser import parse_pea_file, detect_units, extract_unit_content
+from pea_parser import detect_subject, detect_units, extract_word_week_requirements, parse_pea_file
 from gemini_service import (
-    generate_full_semester_ai,
-    generate_single_month_ai,
-    get_available_models,
-    test_provider_connection,
     AI_PROVIDERS,
-    DEFAULT_MODEL,
-    VERIFIED_FREE_MODELS
+    AUTO_PROVIDERS,
+    ModelAvailability,
+    generate_full_semester_ai,
+    get_automatic_models,
+    test_provider_connection,
 )
 from excel_generator import (
     generate_full_semester_excel,
     convert_semester_excel_to_markdown,
     audit_markdown_for_tags
 )
-from catalog_service import get_catalogs, get_strategies_list, get_soft_skills_list
+from catalog_service import get_catalogs
 
 # Configuración de página
 st.set_page_config(
@@ -152,36 +152,83 @@ with st.sidebar:
         help=f"Ingresa tu clave de {selected_provider}. Prefijo típico: {prov_cfg['key_prefix']}"
     )
 
+    api_key = api_key.strip()
+    selected_model = prov_cfg["default_model"]
+    candidate_models = None
+    key_identity = (selected_provider, hashlib.sha256(api_key.encode()).hexdigest())
+    health_by_key = st.session_state.setdefault("ai_model_health", {})
+    availability = health_by_key.setdefault(key_identity, ModelAvailability()) if api_key else None
+
     if not api_key:
-        st.warning(f"⚠️ Ingresa tu API Key de {selected_provider}.")
-        st.markdown(f"[👉 Obtener clave de {selected_provider}]({prov_cfg['help_url']})")
-        selected_model = prov_cfg["default_model"]
+        st.warning(f"Ingresa tu API Key de {selected_provider}.")
+        st.markdown(f"[Obtener clave de {selected_provider}]({prov_cfg['help_url']})")
     else:
-        st.success(f"✅ Clave ingresada ({selected_provider})")
+        automatic = False
+        available = []
+        eligible = []
+        if selected_provider in AUTO_PROVIDERS:
+            automatic = st.radio(
+                "Selección del modelo",
+                ["Automático · nivel gratuito", "Manual"],
+                horizontal=True,
+            ).startswith("Automático")
+            refresh = st.button("Actualizar catálogo de modelos", use_container_width=True)
+            catalogs_by_key = st.session_state.setdefault("ai_catalogs_by_key", {})
+            catalog = catalogs_by_key.get(key_identity)
+            if refresh or catalog is None:
+                with st.spinner("Consultando el catálogo del proveedor..."):
+                    try:
+                        models = get_automatic_models(selected_provider, api_key)
+                        catalog = {"models": models, "error": ""}
+                    except Exception:
+                        catalog = {
+                            "models": catalog["models"] if catalog else [],
+                            "error": "No se pudo consultar el catálogo. Comprueba la clave o la conexión.",
+                        }
+                catalogs_by_key[key_identity] = catalog
+            available = [model for model in catalog["models"] if model not in availability.unavailable]
+            eligible = availability.ready(available)
+            if availability.preferred in eligible:
+                eligible = [availability.preferred, *[model for model in eligible if model != availability.preferred]]
 
-        # Modelos del Proveedor
-        model_options = prov_cfg["models"]
-        chosen_model_sel = st.selectbox(
-            f"Modelo ({selected_provider})",
-            options=model_options,
-            index=0,
-            help=f"Modelos recomendados y probados para {selected_provider}."
-        )
+            if automatic:
+                candidate_models = eligible
+                selected_model = eligible[0] if eligible else ""
+                if selected_provider in {"Google Gemini", "Groq Cloud"}:
+                    st.caption("Los modelos admiten nivel gratuito. El proveedor aplica el plan de tu cuenta.")
+                if not eligible:
+                    st.warning(catalog["error"] or "No hay un modelo gratuito disponible en este momento.")
+            if availability.unavailable:
+                st.caption("Retirados para esta clave (404): " + ", ".join(sorted(availability.unavailable)))
+            cooling = [model for model in available if model not in eligible]
+            if cooling:
+                st.caption("En pausa por saturación o cuota: " + ", ".join(cooling))
 
-        custom_model = st.text_input(
-            "O especificar modelo personalizado (opcional):",
-            value="",
-            help="Deja en blanco para usar el modelo del selector arriba."
-        )
-        selected_model = custom_model.strip() if custom_model.strip() else chosen_model_sel
+        if not automatic:
+            defaults = [] if selected_provider == "Google Gemini" else prov_cfg["models"]
+            options = list(dict.fromkeys([
+                *available, *[model for model in defaults if model not in availability.unavailable],
+            ]))
+            selected_model = st.selectbox(f"Modelo ({selected_provider})", options) if options else ""
+            custom = st.text_input("Modelo personalizado (opcional)", key=f"custom_model_{selected_provider}")
+            selected_model = custom.strip() or selected_model
+            if selected_provider == "Google Gemini":
+                selected_model = selected_model.removeprefix("models/")
+            if selected_model in availability.unavailable:
+                st.warning(f"{selected_model} devolvió 404 para esta clave. Elige otro modelo.")
+                selected_model = ""
+            if selected_model and eligible and st.checkbox("Cambiar a un modelo gratuito si falla el seleccionado", value=True):
+                candidate_models = [selected_model, *[model for model in eligible if model != selected_model]]
 
-        if st.button(f"🔍 Probar Conexión con {selected_provider}", use_container_width=True):
-            with st.spinner(f"Verificando conexión con {selected_provider}..."):
-                ok, msg = test_provider_connection(selected_provider, api_key, selected_model)
-                if ok:
-                    st.success(msg)
-                else:
-                    st.error(f"Error de conexión: {msg}")
+        if candidate_models:
+            st.caption("Orden de respaldo: " + " → ".join(candidate_models))
+        if selected_model and st.button("Comprobar modelo seleccionado", use_container_width=True):
+            with st.spinner(f"Comprobando salida JSON con {selected_model}..."):
+                ok, message = test_provider_connection(selected_provider, api_key, selected_model, availability)
+            if ok:
+                st.success(message)
+            else:
+                st.warning(message)
 
     st.markdown("---")
 
@@ -237,10 +284,6 @@ st.markdown(
 st.markdown('<div class="creator-badge">👨‍🏫 Desarrollado por Javier Almeida</div>', unsafe_allow_html=True)
 
 # Inicializar estados de sesión
-if "pea_markdown" not in st.session_state:
-    st.session_state["pea_markdown"] = ""
-if "detected_units" not in st.session_state:
-    st.session_state["detected_units"] = []
 if "full_semester_bytes" not in st.session_state:
     st.session_state["full_semester_bytes"] = None
 if "all_months_data" not in st.session_state:
@@ -251,13 +294,6 @@ if "unreplaced_tags" not in st.session_state:
     st.session_state["unreplaced_tags"] = []
 
 
-# Si existe PEA.md en local y no se ha cargado uno nuevo, ofrecer cargarlo como base
-if not st.session_state["pea_markdown"] and os.path.exists("PEA.md"):
-    with open("PEA.md", "r", encoding="utf-8", errors="ignore") as f:
-        st.session_state["pea_markdown"] = f.read()
-        st.session_state["detected_units"] = detect_units(st.session_state["pea_markdown"])
-
-
 col1, col2 = st.columns([1, 1], gap="large")
 
 # ----------------------------------------------------
@@ -266,32 +302,47 @@ col1, col2 = st.columns([1, 1], gap="large")
 with col1:
     st.markdown("### 📄 Paso 1: Documento Rector (PEA)")
 
-    if os.path.exists("PEA.pdf") or os.path.exists("PEA.md"):
-        st.markdown('<div class="badge-info">📘 PEA detectado en la carpeta del proyecto (PMCT-204: Sistemas Digitales)</div>', unsafe_allow_html=True)
-
     pea_file = st.file_uploader(
-        "Sube tu PEA (Word .docx, PDF .pdf o Excel .xlsx):",
-        type=["docx", "pdf", "xlsx", "xls", "md"],
-        help="Soporta cualquier archivo curricular. Si no subes uno nuevo, se utilizará el PEA detectado en tu carpeta."
+        "Sube tu PEA (Word, PDF, Excel o Markdown)",
+        type=["docx", "pdf", "xlsx", "md"],
+        help="Si no subes un archivo, se usa el PEA local cuando está disponible.",
     )
-
-    if pea_file is not None:
-        file_bytes = pea_file.read()
+    pea_markdown = ""
+    pea_identity = None
+    asignatura = ""
+    week_requirements = {}
+    local_pea = next((Path(name) for name in ("PEA.md", "PEA.pdf") if Path(name).is_file()), None)
+    if pea_file is not None or local_pea is not None:
         try:
-            with st.spinner("Procesando PEA y analizando estructura curricular..."):
-                md_content = parse_pea_file(file_bytes, pea_file.name)
-                units = detect_units(md_content)
-                st.session_state["pea_markdown"] = md_content
-                st.session_state["detected_units"] = units
-
-            st.success(f"✅ PEA procesado con éxito ({len(units)} unidades/secciones detectadas)")
-
-        except Exception as e:
-            st.error(f"Error al procesar el archivo PEA: {e}")
-
-    if st.session_state["pea_markdown"]:
-        with st.expander("👁️ Vista previa del contenido estructurado del PEA"):
-            st.markdown(st.session_state["pea_markdown"][:2500] + "\n\n*(Continuación del PEA en memoria...)*")
+            if pea_file is not None:
+                filename, content = pea_file.name, pea_file.getvalue()
+            else:
+                filename, content = local_pea.name, local_pea.read_bytes()
+            identity = (filename, hashlib.sha256(content).hexdigest())
+            loaded = st.session_state.get("parsed_pea")
+            if loaded is None or loaded["identity"] != identity or "week_requirements" not in loaded:
+                with st.spinner("Procesando el PEA..."):
+                    markdown = parse_pea_file(content, filename)
+                    if not markdown.strip():
+                        raise ValueError("El archivo no contiene texto curricular legible.")
+                    loaded = {
+                        "identity": identity,
+                        "markdown": markdown,
+                        "subject": detect_subject(markdown, filename),
+                        "units": len(detect_units(markdown)),
+                        "week_requirements": extract_word_week_requirements(content)
+                        if filename.lower().endswith(".docx") else {},
+                    }
+                    st.session_state["parsed_pea"] = loaded
+            pea_identity, pea_markdown, asignatura = identity, loaded["markdown"], loaded["subject"]
+            week_requirements = loaded["week_requirements"]
+            st.caption(f"PEA activo: {filename} · {loaded['units']} secciones detectadas")
+            if asignatura:
+                st.write(f"Asignatura: {asignatura}")
+            with st.expander("Vista previa del contenido del PEA"):
+                st.markdown(pea_markdown[:2500])
+        except Exception as exc:
+            st.error(f"Error al procesar el PEA seleccionado: {exc}")
 
     st.markdown("---")
     st.markdown("### 🎯 Paso 2: Configuración Pedagógica")
@@ -328,12 +379,12 @@ with col1:
         )
         special_instructions = st.text_input(
             "Instrucciones particulares para la IA (opcional):",
-            placeholder="Ej. Énfasis en prácticas de simulación Proteus/Tinkercad y guías Floyd"
+            placeholder="Ej. Priorizar prácticas con los recursos indicados en el PEA"
         )
 
 
 # ----------------------------------------------------
-# COLUMNA 2: Plantilla Excel, Calendario de 16 Semanas y Metadatos
+# COLUMNA 2: Plantilla Excel y calendario de 16 semanas
 # ----------------------------------------------------
 with col2:
     st.markdown("### 📝 Paso 3: Plantilla Excel y Calendario")
@@ -387,34 +438,55 @@ with col2:
                 st.caption(f"Semana {w_num}: {calendar_dates[m][idx]['ini']} hasta {calendar_dates[m][idx]['fin']}")
 
     st.markdown("#### 🏢 Metadatos Administrativos de la Asignatura:")
-    with st.expander("Modificar datos de cabecera", expanded=False):
-        mc1, mc2 = st.columns(2)
-        with mc1:
-            carrera_val = st.text_input("CARRERA:", value="Mecatrónica")
-            asignatura_val = st.text_input("ASIGNATURA:", value="Sistemas Digitales")
-            docente_val = st.text_input("DOCENTE:", value="Javier Almeida")
-            horas_val = st.text_input("HORAS SEMANALES:", value="5")
-            titulo3_val = st.text_input("TÍTULO 3er NIVEL:", value="Ingeniero Mecatrónico")
-        with mc2:
-            titulo4_val = st.text_input("TÍTULO 4to NIVEL:", value="Máster en Investigación en Educación")
-            periodo_lec_val = st.text_input("PERIODO LECTIVO:", value="2026-II")
-            periodo_acad_val = st.text_input("PERIODO ACADÉMICO:", value="2")
-            paralelo_val = st.text_input("PARALELO(S):", value="A")
-            jornada_val = st.text_input("JORNADA(S):", value="Matutina")
-            aprobado_por_val = st.text_input("APROBADO POR:", value="Ing. Roberto Ortega")
+    metadata = {}
+    with st.expander("Modificar datos de cabecera"):
+        left, right = st.columns(2)
+        with left:
+            metadata["carrera"] = st.text_input("CARRERA:").strip()
+            metadata["asignatura"] = st.text_input("ASIGNATURA:").strip()
+            metadata["docente"] = st.text_input("DOCENTE:").strip()
+            metadata["horas_semanales"] = st.text_input("HORAS SEMANALES:").strip()
+            metadata["titulo_3"] = st.text_input("TÍTULO 3er NIVEL:").strip()
+        with right:
+            metadata["titulo_4"] = st.text_input("TÍTULO 4to NIVEL:").strip()
+            metadata["periodo_lectivo"] = st.text_input("PERIODO LECTIVO:").strip()
+            metadata["periodo_academico"] = st.text_input("PERIODO ACADÉMICO:").strip()
+            metadata["paralelo"] = st.text_input("PARALELO(S):").strip()
+            metadata["jornada"] = st.text_input("JORNADA(S):").strip()
+            metadata["aprobado_por"] = st.text_input("APROBADO POR:").strip()
 
     st.markdown("---")
     st.markdown("### 🚀 Paso 4: Generación Semestral")
 
-    generate_all_btn = st.button("⚡ GENERAR PLANIFICACIÓN COMPLETA (4 MESES / 16 SEMANAS)", type="primary", use_container_width=True)
+    generation_subject = asignatura or metadata["asignatura"] or "Asignatura del PEA"
+    run_identity = hashlib.sha256(
+        repr((
+            pea_identity, calendar_dates, generation_subject, complexity,
+            methodology, modality, special_instructions,
+        )).encode()
+    ).hexdigest()
+    run = st.session_state.get("generation_checkpoint")
+    if run and run["identity"] != run_identity:
+        run = None
+    saved_weeks = len(run["models"]) if run else 0
+    if saved_weeks:
+        st.info(f"Hay {saved_weeks} semanas validadas. Puedes reanudar con otro modelo, clave o proveedor.")
+    button_label = "Reanudar planificación" if saved_weeks else "Generar planificación completa (16 semanas)"
+    generate_all_btn = st.button(button_label, type="primary", use_container_width=True, key="generate_semester")
 
     if generate_all_btn:
         if not api_key:
-            st.error("❌ Por favor ingresa tu API Key de Gemini en la barra lateral.")
-        elif not st.session_state["pea_markdown"]:
-            st.error("❌ Por favor sube un archivo PEA (.docx, .pdf o .xlsx) en el Paso 1.")
+            st.error(f"Ingresa una API Key de {selected_provider} en la barra lateral.")
+        elif not selected_model:
+            st.error("No hay un modelo disponible. Actualiza el catálogo o selecciona otro proveedor o modelo.")
+        elif not pea_markdown:
+            st.error("Sube un archivo PEA (.docx, .pdf o .xlsx) en el Paso 1.")
         else:
             try:
+                if run is None:
+                    run = {"identity": run_identity, "months": {}, "models": {}}
+                    st.session_state["generation_checkpoint"] = run
+
                 progress_bar = st.progress(0, text="Iniciando planificación de las 16 semanas...")
 
                 def update_progress(m_num, msg):
@@ -422,84 +494,93 @@ with col2:
                     progress_bar.progress(pct, text=msg)
 
                 # Generar los 4 meses encadenados
-                with st.spinner(f"Procesando con {selected_provider} ({selected_model}) y catálogos institucionales..."):
+                with st.spinner(f"Procesando el PEA con {selected_provider}..."):
                     all_months_data = generate_full_semester_ai(
                         api_key=api_key,
-                        pea_content=st.session_state["pea_markdown"],
+                        pea_content=pea_markdown,
                         calendar_dates=calendar_dates,
-                        asignatura=asignatura_val,
+                        asignatura=generation_subject,
                         complexity=complexity,
                         methodology=methodology,
                         modality=modality,
                         special_instructions=special_instructions,
                         model_name=selected_model,
                         provider=selected_provider,
-                        progress_callback=update_progress
+                        progress_callback=update_progress,
+                        candidate_models=candidate_models,
+                        checkpoint=run["months"],
+                        model_log=run["models"],
+                        availability=availability,
+                        week_requirements=week_requirements,
                     )
-                    st.session_state["all_months_data"] = all_months_data
-
-                    progress_bar.progress(95, text="Maquetando las 4 hojas en Excel (MES 1 a 4) y la RÚBRICA de evaluación...")
-
-                    metadata_dict = {
-                        "carrera": carrera_val,
-                        "asignatura": asignatura_val,
-                        "docente": docente_val,
-                        "horas_semanales": horas_val,
-                        "titulo_3": titulo3_val,
-                        "titulo_4": titulo4_val,
-                        "periodo_lectivo": periodo_lec_val,
-                        "periodo_academico": periodo_acad_val,
-                        "paralelo": paralelo_val,
-                        "jornada": jornada_val,
-                        "aprobado_por": aprobado_por_val
-                    }
+                    progress_bar.progress(95, text="Preparando los cuatro planes mensuales y las rúbricas por actividad...")
 
                     template_to_use = uploaded_template if (template_source_mode == "uploaded" and uploaded_template) else "Plantilla.xlsx"
                     excel_stream = generate_full_semester_excel(
                         template_source=template_to_use,
                         all_months_data=all_months_data,
-                        metadata=metadata_dict,
-                        rubrica_path="Rubrica.md"
+                        metadata=metadata,
+                        rubrica_path="Rubrica.md",
+                        clear_administrative=True,
                     )
 
                     # Auditoría de Integridad: Convertir a Markdown y verificar 0 etiquetas {{...}}
                     semester_md = convert_semester_excel_to_markdown(excel_stream)
                     unreplaced_tags = audit_markdown_for_tags(semester_md)
 
+                    # Guardar automáticamente copia local en Excel y Markdown
+                    output_subject = metadata["asignatura"] or asignatura
+                    clean_subj = re.sub(r"[^\w]+", "_", output_subject).strip("_") or "Asignatura"
+                    plan_name = f"Plan_Semestral_16_Semanas_{clean_subj}"
+                    output_name = plan_name
+                    version = 2
+                    while os.path.exists(f"{output_name}.xlsx") or os.path.exists(f"{output_name}.md"):
+                        output_name = f"{plan_name}_v{version}"
+                        version += 1
+                    with open(f"{output_name}.xlsx", "wb") as f_x:
+                        f_x.write(excel_stream.getvalue())
+                    with open(f"{output_name}.md", "w", encoding="utf-8") as f_m:
+                        f_m.write(semester_md)
+
+                    st.session_state["all_months_data"] = all_months_data
+                    st.session_state["plan_models"] = dict(run["models"])
                     st.session_state["full_semester_bytes"] = excel_stream
                     st.session_state["semester_md"] = semester_md
                     st.session_state["unreplaced_tags"] = unreplaced_tags
 
-                    # Guardar automáticamente copia local en Excel y Markdown
-                    clean_subj = re.sub(r'[^a-zA-Z0-9_]', '_', asignatura_val or 'Asignatura')
-                    with open(f"Plan_Semestral_16_Semanas_{clean_subj}.xlsx", "wb") as f_x:
-                        f_x.write(excel_stream.getvalue())
-                    with open(f"Plan_Semestral_16_Semanas_{clean_subj}.md", "w", encoding="utf-8") as f_m:
-                        f_m.write(semester_md)
-
+                    st.session_state["plan_pea_identity"] = pea_identity
+                    st.session_state["plan_output_name"] = output_name
+                    st.session_state.pop("generation_checkpoint", None)
                     progress_bar.progress(100, text="✨ ¡Planificación Semestral de 16 Semanas generada y auditada con éxito!")
 
             except Exception as e:
                 st.error(f"Ocurrió un error durante la generación semestral: {e}")
+                saved = st.session_state.get("generation_checkpoint", {}).get("models", {})
+                if saved:
+                    st.info(f"Se conservaron {len(saved)} semanas verificadas. Puedes reanudar en esta pestaña incluso si cambias de proveedor.")
 
 
 # ==========================================
 # PASO 5: DESCARGA Y VISTA PREVIA SEMESTRAL
 # ==========================================
-if st.session_state["full_semester_bytes"] is not None and st.session_state["all_months_data"] is not None:
+if (
+    st.session_state["full_semester_bytes"] is not None
+    and st.session_state["all_months_data"] is not None
+    and pea_identity == st.session_state.get("plan_pea_identity")
+):
     st.markdown("---")
-    st.markdown("## 📥 Descarga del Plan Semestral Completo (4 Meses / 16 Semanas + Rúbrica)")
+    st.markdown("## 📥 Descarga del plan semestral con rúbricas por actividad")
 
-    clean_subj = re.sub(r'[^a-zA-Z0-9_]', '_', asignatura_val or 'Asignatura')
-    filename_xlsx = f"Plan_Semestral_16_Semanas_{clean_subj}.xlsx"
-    filename_md = f"Plan_Semestral_16_Semanas_{clean_subj}.md"
+    output_name = st.session_state["plan_output_name"]
+    filename_xlsx = f"{output_name}.xlsx"
+    filename_md = f"{output_name}.md"
 
     # Banner de Auditoría de Integridad
     unreplaced = st.session_state.get("unreplaced_tags", [])
     if unreplaced:
         st.warning(f"⚠️ Atención: Se detectaron {len(unreplaced)} etiquetas sin reemplazar: {unreplaced[:5]}")
     else:
-        st.success("✅ **Auditoría de Integridad Exitosa:** 0 etiquetas residuales `{{...}}` en todo el documento semestral (16 semanas verificadas al 100%).")
+        st.success("✅ El documento generado no contiene etiquetas pendientes de la plantilla.")
 
     col_down1, col_down2 = st.columns([1, 1])
     with col_down1:
@@ -520,23 +601,29 @@ if st.session_state["full_semester_bytes"] is not None and st.session_state["all
             use_container_width=True
         )
 
-    # Pestañas interactivas de inspección para los 4 Meses y la Rúbrica
-    st.markdown("### 📋 Vista Previa de los 4 Meses Planificados y Rúbrica:")
-    tab1, tab2, tab3, tab4, tab5 = st.tabs([
+    st.markdown("### 📋 Vista previa de los cuatro meses")
+    st.caption("En el Excel, selecciona una actividad para abrir su rúbrica o usa «Ver rúbricas de la semana» para consultar las cuatro.")
+    month_tabs = st.tabs([
         "📅 MES 1 (Semanas 1 a 4)",
         "📅 MES 2 (Semanas 5 a 8)",
         "📅 MES 3 (Semanas 9 a 12)",
         "📅 MES 4 (Semanas 13 a 16)",
-        "📊 RÚBRICA DE EVALUACIÓN"
     ])
 
     all_data = st.session_state["all_months_data"]
 
-    for m_idx, (tab, m_num) in enumerate(zip([tab1, tab2, tab3, tab4], [1, 2, 3, 4])):
+    for m_num, tab in enumerate(month_tabs, start=1):
         with tab:
             st.markdown(f"#### Contenido Didáctico - MES {m_num}")
             m_dict = all_data.get(m_num, {})
             start_w = (m_num - 1) * 4 + 1
+            model_log = st.session_state.get("plan_models", {})
+            used = [
+                f"semana {week}: {model_log[week]}"
+                for week in range(start_w, start_w + 4) if week in model_log
+            ]
+            if used:
+                st.caption("Modelos utilizados · " + " | ".join(used))
 
             for w_local in range(1, 5):
                 w_global = start_w + w_local - 1
@@ -565,16 +652,6 @@ if st.session_state["full_semester_bytes"] is not None and st.session_state["all
                         st.warning(f"**Final:**\n{m_dict.get(f'Act_fin{w_local}', '')}")
 
                     st.markdown(f"**Actividad Autónoma:**\n> {m_dict.get(f'Act_aut{w_local}', '')}")
-
-    with tab5:
-        st.markdown("#### 📊 Rúbrica de Evaluación para Actividades Autónomas / Asincrónicas (10 Puntos)")
-        st.caption("Esta rúbrica ha sido incluida como pestaña oficial **'RÚBRICA'** en tu archivo Excel inmediatamente después de MES 4.")
-        if os.path.exists("Rubrica.md"):
-            with open("Rubrica.md", "r", encoding="utf-8", errors="ignore") as f_rub:
-                st.markdown(f_rub.read())
-        else:
-            st.info("Instrumento institucional de 4 criterios (Contenido, Aplicación, Análisis, Organización) generado con éxito en el Excel.")
-
 
 # ==========================================
 # PIE DE PÁGINA (Créditos y Apoyo)

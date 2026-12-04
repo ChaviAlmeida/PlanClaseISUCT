@@ -21,7 +21,6 @@ datas = [
     ('PEA.pdf', '.'),
 ]
 datas += copy_metadata('streamlit')
-datas += copy_metadata('google-genai')
 datas += copy_metadata('openpyxl')
 datas += copy_metadata('requests')
 
@@ -31,7 +30,7 @@ st_datas, st_binaries, st_hidden = collect_all('streamlit')
 datas += st_datas
 
 extra_hidden = list(st_hidden)
-for pkg in ['google.genai', 'openpyxl', 'pypdf', 'docx', 'mammoth', 'requests']:
+for pkg in ['openpyxl', 'pypdf', 'docx', 'mammoth', 'requests', 'uvicorn', 'websockets']:
     try:
         extra_hidden += collect_submodules(pkg)
     except Exception:
@@ -48,9 +47,7 @@ a = Analysis(
         'streamlit.web.cli',
         'streamlit.runtime.scriptrunner.magic_funcs',
         'openpyxl',
-        'google.genai',
-        'google.genai.types',
-        'google.genai.errors',
+        'dotenv',
         'requests',
         'requests.adapters',
         'urllib3',
