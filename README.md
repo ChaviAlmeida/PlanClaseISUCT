@@ -1,5 +1,7 @@
 # 📅 PlanClase AI - Automatizador de Planificación Semestral (16 Semanas / 4 Meses) en Excel
 
+**[⬇️ Descargar PlanClase AI v5.0.0 para Windows (.zip)](https://github.com/ChaviAlmeida/PlanClaseISUCT/releases/download/v5.0.0/PlanClaseAI_Portable_Windows_v5.zip)**
+
 Aplicación de escritorio en Python y Streamlit que convierte un PEA de Word, PDF o Excel en una planificación de 16 semanas. Admite Google Gemini, OpenRouter, Groq, OpenAI y Anthropic. El libro de Excel contiene cuatro pestañas de planificación mensual y una pestaña de rúbricas por mes:
 - **`MES 1`** (Semanas 1 a 4)
 - **`MES 2`** (Semanas 5 a 8)
